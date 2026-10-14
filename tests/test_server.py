@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -94,6 +95,23 @@ class ServerTests(unittest.TestCase):
             with self.subTest(headers=headers), self.assertRaises(HTTPError) as caught:
                 self.post("/api/context", {"files": ["main.tex"]}, token=token, headers=headers)
             self.assertEqual(caught.exception.code, 403)
+
+    def test_editor_styles_have_a_per_page_nonce_and_scripts_stay_local(self):
+        nonces = []
+        for _ in range(2):
+            with urlopen(self.url + '/', timeout=10) as response:
+                html = response.read().decode()
+                nonce = re.search(r'name="papre-style-nonce" content="([^"]+)"', html)[1]
+                policy = response.headers['Content-Security-Policy']
+                self.assertIn(f"style-src 'self' 'nonce-{nonce}'", policy)
+                self.assertIn("script-src 'self'", policy)
+                self.assertNotIn('unsafe-inline', policy)
+                self.assertNotIn('unsafe-eval', policy)
+                nonces.append(nonce)
+        self.assertNotEqual(*nonces)
+        for path in ['/editor.js', '/vendor/codemirror.js']:
+            with urlopen(self.url + path, timeout=10) as response:
+                self.assertEqual(response.headers.get_content_type(), 'text/javascript')
 
     def test_source_editor_creates_pending_queue_changes_over_http(self):
         self.store.allow_write = False

@@ -1,8 +1,8 @@
 # Paper Patch Review Editor
 
-**Paper Patch Review Editor** (`papre`) is a local browser interface for reviewing patches from an existing LLM chat before they change a scientific LaTeX manuscript. The white split viewer shows original source on the left, updates on the right, removals in red, and additions in green. Shared custom components keep controls and viewers consistent. There is no frontend build step, CDN dependency, or LLM provider connection.
+**Paper Patch Review Editor** (`papre`) is a local browser interface for reviewing LaTeX or code patches from an existing LLM chat before they change a Git repository. The white split viewer shows original source on the left, updates on the right, removals in red, and additions in green. Shared custom components keep controls and viewers consistent. Update and reconciliation editors use locally bundled [CodeMirror 6](https://github.com/codemirror/dev). Running the app requires no frontend build step, CDN connection, or LLM provider connection.
 
-Python 3.11+ serves the UI and API using only its standard library. Git is required. PDF compilation is optional and requires a TeX installation. For LLM assistance, point the agent to [AGENTS.md](AGENTS.md); it covers app conventions, manuscript patch preparation, and review safeguards.
+Python 3.11+ serves the UI and API using only its standard library. Git is required. LaTeX mode offers optional PDF compilation using a TeX installation. Code mode disables all compilation and PDF tools. For LLM assistance, point the agent to [AGENTS.md](AGENTS.md); it covers app conventions, patch preparation, and review safeguards.
 
 ## Install from GitHub
 
@@ -35,7 +35,9 @@ Open the HTTP address printed by the running app, rather than opening `papre/sta
 
 ## Choose a repository
 
-Click **Choose repository**, then **Browse…** to open your operating system's folder picker. Select the root of your manuscript's Git repository and click **Attach repository**. You can also enter a path (including `~` for your home directory) and click **Go** or press Enter. **Browse folders in this page** provides a fallback with folder navigation and an **Up** button.
+Click **Choose repository**, then **Browse…** to open your operating system's folder picker. Select the root of your Git repository and click **Attach repository**. **Review mode → Automatic** is the default: it selects **LaTeX / PDF** when the repository root contains a nonhidden regular `.tex` file, otherwise **Code**. The picker shows the detected mode before attachment. Only top-level files count, so choose **LaTeX / PDF** manually for a manuscript whose `.tex` files are all in subfolders. Symlinks and directories named with a `.tex` extension do not count. Explicit **LaTeX / PDF** and **Code** selections override detection.
+
+You can also enter a path (including `~` for your home directory) and click **Go** or press Enter. **Browse folders in this page** provides a fallback with folder navigation and an **Up** button. The current mode appears in the toolbar. To change it, reopen **Choose repository** and attach the same folder with another mode. Automatic detection runs again on each attachment; refreshing a review does not change its mode unexpectedly.
 
 The picker starts at the attached repository or the app's launch directory. It can navigate to other local directories by default. Use `--browse-root /path/to/folder` only when you want to restrict repository selection to that folder and its descendants; the restriction applies to both pickers. Choosing a folder does not attach it or create queue folders until you click **Attach repository**.
 
@@ -60,6 +62,28 @@ papre --demo
 This creates a Git repository containing synthetic scientific examples and queues three manuscript edits.
 
 The [example patch](papre/demo/example.patch) targets the bundled [demo manuscript](papre/demo/main.tex). It clarifies three passages without changing its numerical values or equations. In the demo, the patch is already queued: review each change, or choose **Accept pending**, then **Apply accepted changes**. For another repository, generate a patch against that repository's current source instead.
+
+## Code review and multiple windows
+
+Repository attachment and `--repo` use automatic mode selection by default:
+
+```bash
+papre --repo /path/to/repository
+```
+
+Use `--mode auto` explicitly if desired, or force code mode with:
+
+```bash
+papre --mode code --repo /path/to/code --allow-write
+```
+
+Omit `--repo` to choose a repository in the browser. Use `--mode latex` or the picker's **LaTeX / PDF** option to force LaTeX mode, including for documents in subfolders. Code mode reviews existing UTF-8/LF text files up to 2 MB, including Python, JavaScript, C/C++, configuration files, documentation, and extensionless files such as `Makefile`. Binary, non-UTF-8, oversized, and CRLF files are omitted from the Files list. The same queue, original/update viewer, Accept/Reject/Edit, Skip/Archive, export, Apply/Undo, and stale-source safeguards apply. Double-click surrounding source to create pending edits; **More context** expands the editor. Code is displayed as plain text without LaTeX highlighting. No code is executed, tested, built, or deployed by the app. Code mode does not detect TeX tools, start compilation workers, or show PDF controls; preview API requests are refused.
+
+Try `papre --mode code --demo` for the bundled [Python example](papre/demo/example.py) and [code patch](papre/demo/code-example.patch). TeX is not needed for this demo. Plain `papre --demo` retains the LaTeX demo. `papre --mode code --check` checks Git without probing TeX; `papre --repo /path/to/repository --check` uses automatic detection to choose the appropriate tool checks. Without a repository, `papre --check` lists all tools.
+
+Open the same HTTP address in multiple tabs, windows, or browsers and choose a different repository in each. One server and port serve all of them, including a mix of code and LaTeX windows. Repository selection, mode, request token, and Apply/Undo permission belong to each window. During the server run, reloading or duplicating a tab inherits its last repository and mode, then creates a separate session so later selections cannot change another tab. Restarting the server starts new sessions from the launch options or picker.
+
+Windows attached to the same repository share queue files and durable review history. Revision checks reject stale decisions instead of overwriting a newer review. Apply/Undo permission is separate in each window; `--allow-write` supplies its initial value, and the repository dialog can change it independently. Both modes use the same repository history, and existing LaTeX history remains compatible. Preview workers belong to repositories: compiling or changing repositories in one window does not cancel another repository's build. Same-repository LaTeX windows share the latest-request worker.
 
 Runtime files are stored in a user data directory, independently of the installed package:
 
@@ -123,7 +147,7 @@ review_queue/
 3. Click **Accept**, **Reject**, or **Edit** for each change. Only the update is editable. **Cancel edit** discards an unsaved edit. **Save edit** writes the revised patch and preserves the previous file in `superseded`; a changed edit returns to pending for another Accept/Reject decision. **Restore suggestion** is available after a saved edit. You can still reject your own update. **Accept pending** and **Reject pending** resolve all remaining changes.
 4. Review context defaults to ten lines around each change. Choose three, thirty, or **Full file**, or expand a hidden unchanged region. Double-click an unchanged line in the **Update** column to temporarily edit its surrounding paragraph. **Edit section** includes more context, stopping at existing changes and limiting very long sections to 400 lines. The original stays visible and read-only beside the text editor. **Save as patch** compares the edited block with the original source and adds its differences as new pending changes, retaining every existing change's ID and Accept/Reject decision. The previous patch goes to `superseded`; the new changes can be accepted, rejected, or edited again. **Cancel edit** discards the unsaved block. **Open full file** and the sidebar file list offer the same editor, including for source files outside the current patch. Double-click a line already belonging to a change to edit that change instead. With no editable review open, saving creates a new queued patch. Enter or F2 on a focused source line also opens the editor. Stale source, overlapping changes, and stale review revisions are refused; refresh before editing again. The manuscript and Git index stay unchanged until Apply.
 5. When every change is decided, the patch moves into `processed`. It contains only accepted changes; its adjacent `.review.json` receipt retains the decisions and rejected suggestions. An all-rejected patch is empty and has a receipt. Before applying, you can reopen a processed review and change decisions; saving an edit that needs review returns the patch to the queue. Earlier versions are retained in `superseded`.
-6. Opening a valid patch, accepting/rejecting a change, or saving an edit prepares a PDF in the background, even with the preview panel hidden. It uses the selected main document, engine, strict-error setting, and **Proposed changes** (accepted and pending, excluding rejected), **Accepted changes**, or **Working tree** version. Changing a compilation setting also prepares a preview. A newer request cancels the previous compiler and page renderer; intermediate queued requests are discarded. The latest completed preview displays automatically; the first ready PDF opens the preview pane. If you explicitly hide the pane with **PDF preview**, builds continue updating it without reopening it. **Compile preview** in the hamburger menu is optional: it checks for changed repository inputs and reuses the matching finished build or waits for the latest running build. While preparing a replacement, an existing displayed PDF stays visible with its status marked. Repository input changes invalidate cached builds. Compilation uses a separate snapshot with bibliography processing and does not modify the manuscript. Errors are available in the compilation log.
+6. In LaTeX mode, opening a valid patch, accepting/rejecting a change, or saving an edit prepares a PDF in the background, even with the preview panel hidden. It uses the selected main document, engine, strict-error setting, and **Proposed changes** (accepted and pending, excluding rejected), **Accepted changes**, or **Working tree** version. Changing a compilation setting also prepares a preview. A newer request cancels the previous compiler and page renderer; intermediate queued requests are discarded. The latest completed preview displays automatically; the first ready PDF opens the preview pane. If you explicitly hide the pane with **PDF preview**, builds continue updating it without reopening it. **Compile preview** in the hamburger menu is optional: it checks for changed repository inputs and reuses the matching finished build or waits for the latest running build. While preparing a replacement, an existing displayed PDF stays visible with its status marked. Repository input changes invalidate cached builds. Compilation uses a separate snapshot with bibliography processing and does not modify the manuscript. Errors are available in the compilation log.
 
    **Hide sidebar** frees more space, and dragging either vertical divider adjusts the sidebar or PDF width. Focus a divider and use Left/Right arrows for keyboard resizing (Shift for larger steps). Widths and sidebar visibility are remembered in this browser. The main-document chooser is the preview title. **Open PDF**, the expand/restore icon, and the hamburger share its toolbar, and the PDF fills the remaining area without outer padding. The hamburger opens **Compilation settings** as a sliding overlay, closed by default, with **Viewer**, rendered-page zoom, version, engine, strict-error options, **Compile preview**, and **Show log**. Opening it keeps the PDF at the same size. Close it with **Close**, the hamburger, a click outside, or Escape. **Compile preview** closes the overlay while displaying the build. The outward-arrows icon (**Expand PDF** tooltip) fills the workspace; the inward-arrows icon (**Restore split view** tooltip) or Escape restores your previous layout. Both icons retain accessible button labels. Escape closes an open settings overlay first. **Viewer** switches between the original browser PDF and rendered pages; **Page size → Fit width** fits rendered pages to the available width.
 7. **Apply accepted changes** checks the baseline again, then modifies only accepted manuscript text in the working tree. **Export accepted patch** works with Apply disabled. Review the Git diff, commit, and use your existing Overleaf Git sync workflow. **Undo apply** restores the baseline only if the files still match the applied result; it refuses to overwrite later edits and leaves the index unchanged.
@@ -165,8 +189,20 @@ An exact-match JSON alternative:
 
 Each search must match exactly once. Include surrounding text when needed for uniqueness. Escape LaTeX backslashes in JSON (`\\section`, for example). Multiple edits to one file run in order. After an imported JSON patch is revised, it is saved as a unified `.patch`; the prior JSON remains in `superseded`.
 
+## Editing comments and reconciling outdated patches
+
+Update editors, source-region editors, and editable reconciliation results share CodeMirror. **Command + /** on macOS or **Control + /** toggles comments on the selected lines; with no selection it toggles the current line. Standard undo restores the change. TeX uses `%`, Python uses `#`, and supported languages use their own line or block syntax. Formats without defined comment syntax, including JSON, do not receive invented comments. The original/current side stays read-only. Saving still updates the review patch, and Reject remains available.
+
+When a loaded patch cannot apply, its warning offers **Reconcile** alongside **Skip** and **Archive**. An archived patch also offers **Reconcile** when opened from **Superseded**. This step is optional. It shows the current file on the left and an editable proposed resolution on the right, using CodeMirror's merge viewer.
+
+The normal importer already accepts many line-number offsets when unchanged context matches. Reconciliation searches exact patch context at its current position, including moved start/end context. When a saved review baseline exists, Git performs a three-way merge of the baseline, current source, and patch update, preserving unrelated current edits. A standalone unified diff supplies only hunk context, so ambiguous or absent anchors require confirmation of **Start line** and **Lines to replace**. The displayed context and matching line numbers help locate the intended region. Confirming a different range rebuilds that file's candidate; changing the range after editing asks before discarding its resolution edits.
+
+For conflicts, choose **Keep current**, **Use patch**, or edit the resolved update. All target ranges and conflict markers must be resolved before saving. **Save reconciled patch** creates fresh pending changes against the current source; prior Accept/Reject decisions are reset for the new review. The queued patch's previous version goes to `superseded`. Reviving an archived patch creates a new queue entry and retains the original archive. Cancel leaves the patch and source untouched. Nothing changes repository source or Git's index until the user explicitly applies accepted changes. A changed source, patch file, or review revision blocks saving and requires reopening reconciliation.
+
 ## Extension points and limits
 
+- `papre/reconcile.py`: context relocation and Git three-way merge preparation, with explicit target confirmation for ambiguous matches.
+- `papre/static/editor.js`: shared CodeMirror update and merge editors. `frontend/` contains the pinned development dependencies and bundle entry point; users receive the ready-made local bundle.
 - `papre/core.py`: repository validation, isolated import, review decisions, patch generation, Apply/Undo, baseline checks, and SQLite history.
 - `papre/queue.py`: directory discovery, enqueue, skip, archive, version preservation, processing, and review receipts.
 - `papre/preview.py`: snapshots, the latest-request background worker, process cancellation, preview reuse, timeouts, logs, PDFs, and rendered pages.
@@ -174,7 +210,7 @@ Each search must match exactly once. Include surrounding text when needed for un
 - `papre/picker.py`: native desktop folder dialogs with cancellation and an in-page fallback.
 - `papre/static/components.js`: shared custom controls, settings drawers, resizable dividers, and split/source viewers. `app.js` coordinates the workflow; `layout.js` manages panel widths and expanded PDF viewing; `style.css` defines their appearance.
 
-This version changes existing UTF-8/LF `.tex`, `.bib`, `.sty`, `.cls`, and `.bst` files up to 2 MB. It excludes file creation/deletion, renames, permission changes, binary patches, hidden paths, symlinks, Git's quoted path syntax, and changes inside `review_queue`. Ordinary filenames containing spaces and existing dirty worktrees are supported. Queued patches are limited to 16 MB.
+LaTeX mode changes existing UTF-8/LF `.tex`, `.bib`, `.sty`, `.cls`, and `.bst` files up to 2 MB. Code mode accepts any existing nonhidden UTF-8/LF text file within the same limit. It excludes file creation/deletion, renames, permission changes, binary patches, hidden paths, symlinks, Git's quoted path syntax, and changes inside `review_queue`. Ordinary filenames containing spaces and existing dirty worktrees are supported. Queued patches are limited to 16 MB.
 
 Previews copy tracked and nonignored regular files, including images. Queue artifacts, ignored assets, external symlinks, and hidden files are omitted. Snapshots are limited to 64 MB per file and 256 MB total. Compilation stops after 120 seconds. Rendering stops after 45 seconds and displays up to 50 pages; the original PDF includes all pages. Builds and logs remain in review state; old `builds/` folders can be removed while the server is stopped.
 
@@ -182,7 +218,7 @@ Compilation continues through recoverable LaTeX errors by default. If the engine
 
 The compiler disables shell escape and automatic `latexmkrc` execution and restricts TeX input/output paths. It is intended for trusted local manuscripts and is not an operating-system sandbox. Packages such as `minted` or custom `.latexmkrc` rules require an extension to the compiler adapter. Local TeX versions and packages may render differently from Overleaf. A preview produced despite errors is explicitly distinguished from a successful compilation; incomplete PDF files are not served.
 
-The server binds only to loopback and guards mutations with a request token and repository identity. Repository attachment affects the server's current session; use one browser session per server when switching repositories. Saved decisions use revisions to prevent competing edits from silently overwriting each other. If an Apply/Undo operation is interrupted, startup compares recovery snapshots with source and locks ambiguous results instead of overwriting files.
+The server binds only to loopback and guards mutations with a request token and repository identity. Each window has its own repository selection, mode, token, and Apply/Undo permission. Session-scoped API and download URLs keep requests attached to that selection. Saved decisions use revisions to prevent competing edits from silently overwriting each other. If an Apply/Undo operation is interrupted, startup compares recovery snapshots with source and locks ambiguous results instead of overwriting files.
 
 ## Development and verification
 
@@ -201,6 +237,7 @@ For optional browser verification and distribution builds:
 python -m pip install -e ".[dev]"
 python -m playwright install chromium
 python tests/browser_smoke.py
+python tests/browser_code_smoke.py
 python -m build
 ```
 
@@ -209,3 +246,15 @@ The browser workflow checks the directory picker, white split viewer, context ex
 `run-local.sh` is a convenience launcher for a source checkout on macOS/Linux. It uses `python3` by default; set `PAPRE_PYTHON` to choose another interpreter. Installed users can use the `papre` command from any working directory.
 
 `pyproject.toml` defines the build backend, package metadata, console command, and optional development dependencies. `MANIFEST.in` includes source assets and development documentation in source distributions. The root `.gitignore` excludes runtime data, environments, credentials, caches, and generated artifacts while retaining demo sources and patch fixtures.
+
+The code browser workflow verifies code editing, review/export/Apply/Undo, source-region edits, hidden PDF controls, independent windows on one port, reload/duplicate isolation, and a simultaneous LaTeX session. Its final PDF check uses the same TeX tools as the LaTeX workflow. Backend code-mode tests assert that TeX discovery is never called.
+
+To refresh the bundled editor during development, use Node.js and npm only for this step:
+
+```bash
+cd frontend
+npm ci --ignore-scripts
+npm run build
+```
+
+The lockfile pins editor dependencies. Commit the updated `papre/static/vendor/codemirror.js` and `LICENSES.txt` together with the frontend sources and lockfile. The Python installation and local server do not invoke npm. `python tests/browser_editor_reconcile.py` checks comments, undo, conflict resolution, archive revival, and local-only editor assets.

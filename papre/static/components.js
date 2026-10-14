@@ -1,3 +1,4 @@
+import './editor.js';
 // Shared custom components. All instances use these controls and this diff renderer.
 export const $ = (selector, parent = document) => parent.querySelector(selector);
 export const $$ = (selector, parent = document) => [...parent.querySelectorAll(selector)];
@@ -184,18 +185,19 @@ export function splitLines(text) {
   if (!text) return [];
   const lines = text.split('\n'); if (lines.at(-1) === '') lines.pop(); return lines;
 }
-function code(text) {
+function code(text, mode = 'latex') {
   const element = node('span', 'code');
+  if (mode === 'code') { element.textContent = text || ' '; return element; }
   for (const token of text.split(/(\\[a-zA-Z@]+\*?|%.*$)/g)) {
     element.append(node('span', token.startsWith('%') ? 'syntax-comment' : token.startsWith('\\') ? 'syntax-command' : '', token));
   }
   if (!text) element.append(document.createTextNode(' '));
   return element;
 }
-function cell(text, number, mark = '', kind = '') {
+function cell(text, number, mark = '', kind = '', mode = 'latex') {
   const element = node('div', 'diff-cell ' + kind);
   element.append(node('span', 'line-number', number ?? ''), node('span', 'line-mark', mark));
-  element.append(text === null ? node('span', 'code', ' ') : code(text));
+  element.append(text === null ? node('span', 'code', ' ') : code(text, mode));
   return element;
 }
 function editableLine(element, path, line) {
@@ -215,24 +217,23 @@ class SourceRegionEditor extends HTMLElement {
     const toolbar = node('div', 'hunk-toolbar'), actions = node('div', 'hunk-actions');
     toolbar.append(node('span', 'muted', `${region.path} · lines ${region.start + 1}–${Math.max(region.start + 1, region.end)} · new changes`));
     if (region.scope !== 'section') {
-      const more = button('Edit section', () => this.emit('section'));
+      const more = button(region.mode === 'code' ? 'More context' : 'Edit section', () => this.emit('section'));
       more.disabled = busy || (region.draft ?? region.before) !== region.before;
       more.title = 'Include more surrounding source, stopping at existing changes'; actions.append(more);
     }
     toolbar.append(actions); wrapper.append(toolbar);
     const row = node('div', 'diff-editor-row'), left = node('div', 'region-original'), right = node('div', 'editor-update');
     left.append(node('div', 'region-label', 'Original · read-only'));
-    splitLines(region.before).forEach((text, i) => left.append(cell(text, region.start + i + 1)));
+    splitLines(region.before).forEach((text, i) => left.append(cell(text, region.start + i + 1, '', '', region.mode)));
     const field = node('ui-field'); field.setAttribute('label', 'Edit update');
-    const input = node('textarea', 'update-editor'); input.spellcheck = false; input.disabled = busy;
-    input.setAttribute('aria-label', `New patch for ${region.path}`); input.value = region.draft ?? region.before;
-    input.rows = Math.max(8, Math.min(24, splitLines(input.value).length + 2));
+    const input = node('source-editor', 'update-editor');
+    input.model = {text: region.draft ?? region.before, path: region.path, disabled: busy, label: `New patch for ${region.path}`};
     input.addEventListener('input', () => {
       region.draft = input.value;
       if (actions.firstChild) actions.firstChild.disabled = input.value !== region.before;
       this.emit('input');
     }); field.append(input); right.append(field);
-    right.append(node('p', 'muted', 'Save creates pending changes in the review queue. The manuscript stays unchanged.'));
+    right.append(node('p', 'muted', 'Save creates pending changes in the review queue. Repository source stays unchanged.'));
     const buttons = node('div', 'editor-actions');
     for (const [label, action] of [['Cancel edit', 'cancel'], ['Save as patch', 'save']]) {
       const control = button(label, () => this.emit(action), action === 'save' ? 'primary' : 'default');
@@ -250,6 +251,7 @@ class ReviewDiff extends HTMLElement {
     for (const hunk of this.data.file.hunks) {
       const section = [...this.querySelectorAll('article[data-hunk]')].find(item => item.dataset.hunk === hunk.id);
       if (!section) continue;
+      if (this.data.mode === 'code') continue;
       const location = this.data.locations?.[hunk.id];
       const label = section.querySelector('.change-location');
       label.textContent = location?.page ? `PDF p. ${location.page} · source ¶ ${location.paragraph}` : 'PDF location unavailable';
@@ -263,7 +265,8 @@ class ReviewDiff extends HTMLElement {
   }
   render() {
     if (!this.data) return;
-    const {file, context, active, busy, drafts, editing, expanded, contextEdit} = this.data;
+    const {file, context, active, busy, drafts, editing, expanded, contextEdit, mode} = this.data;
+    const diffCell = (text, number, mark = '', kind = '') => cell(text, number, mark, kind, mode);
     const wrapper = node('section', 'file-diff'), header = node('div', 'file-header');
     header.append(node('strong', '', file.path), button('Open full file', () => {
       this.dispatchEvent(new CustomEvent('open-source', {bubbles: true, detail: file.path}));
@@ -298,9 +301,9 @@ class ReviewDiff extends HTMLElement {
             const editor = node('source-region-editor'); wrapper.append(editor); editor.model = {region, busy: this.data.savingSource};
             i = region.end - 1; continue;
           }
-          const row = node('div', 'diff-row'), update = cell(base[i], i + offset + 1);
+          const row = node('div', 'diff-row'), update = diffCell(base[i], i + offset + 1);
           if (active && !busy) editableLine(update, file.path, i + 1);
-          row.append(cell(base[i], i + 1), update); wrapper.append(row);
+          row.append(diffCell(base[i], i + 1), update); wrapper.append(row);
         }
         pos = b;
       }
@@ -312,9 +315,11 @@ class ReviewDiff extends HTMLElement {
       const toolbar = node('div', 'hunk-toolbar'), meta = node('div', 'hunk-meta'), actions = node('div', 'hunk-actions');
       meta.append(node('span', '', `Change ${index + 1}`), node('span', 'decision', hunk.decision));
       if (hunk.new !== hunk.suggested) meta.append(node('span', '', 'edited'));
-      meta.append(node('span', 'change-location'));
-      const scroll = button('Scroll to Section', () => this.action('preview-section', hunk));
-      scroll.classList.add('scroll-section'); actions.append(scroll);
+      if (mode !== 'code') {
+        meta.append(node('span', 'change-location'));
+        const scroll = button('Scroll to Section', () => this.action('preview-section', hunk));
+        scroll.classList.add('scroll-section'); actions.append(scroll);
+      }
       for (const [name, decision] of [['Accept', 'accepted'], ['Reject', 'rejected'], ['Edit', null]]) {
         const control = button(name, () => this.action(decision ? 'decision' : 'edit', hunk, decision ? {decision} : {}), name.toLowerCase());
         control.disabled = !active || busy;
@@ -325,12 +330,11 @@ class ReviewDiff extends HTMLElement {
       const oldLines = splitLines(hunk.old), newLines = splitLines(hunk.new);
       if (editing.has(hunk.id)) {
         const row = node('div', 'diff-editor-row'), left = node('div', 'editor-original'), right = node('div', 'editor-update');
-        oldLines.forEach((text, i) => left.append(cell(text, hunk.start + i + 1, '-', 'removed')));
-        if (!oldLines.length) left.append(cell(null, null));
+        oldLines.forEach((text, i) => left.append(diffCell(text, hunk.start + i + 1, '-', 'removed')));
+        if (!oldLines.length) left.append(diffCell(null, null));
         const field = node('ui-field'); field.setAttribute('label', 'Edit update');
-        const input = node('textarea', 'update-editor'); input.spellcheck = false;
-        input.setAttribute('aria-label', `Update for change ${index + 1} in ${file.path}`);
-        input.value = drafts.get(hunk.id) ?? hunk.new;
+        const input = node('source-editor', 'update-editor');
+        input.model = {text: drafts.get(hunk.id) ?? hunk.new, path: file.path, disabled: busy, label: `Update for change ${index + 1} in ${file.path}`};
         input.addEventListener('input', () => {
           if (input.value === hunk.new) drafts.delete(hunk.id); else drafts.set(hunk.id, input.value);
           this.dispatchEvent(new CustomEvent('draft-change', {bubbles: true}));
@@ -338,12 +342,13 @@ class ReviewDiff extends HTMLElement {
         const buttons = node('div', 'editor-actions');
         buttons.append(button('Cancel edit', () => this.action('cancel', hunk)), button('Save edit', () => this.action('save', hunk, {new: input.value}), 'primary'));
         if (hunk.new !== hunk.suggested) buttons.prepend(button('Restore suggestion', () => this.action('save', hunk, {new: hunk.suggested})));
+        for (const control of buttons.children) control.disabled = busy;
         right.append(buttons); row.append(left, right); section.append(row);
       } else {
         for (let i = 0; i < Math.max(oldLines.length, newLines.length); i++) {
           const row = node('div', 'diff-row changed');
-          row.append(cell(oldLines[i] ?? null, i < oldLines.length ? hunk.start + i + 1 : null, i < oldLines.length ? '-' : '', i < oldLines.length ? 'removed' : 'empty'),
-            cell(newLines[i] ?? null, i < newLines.length ? hunk.start + offset + i + 1 : null, i < newLines.length ? '+' : '', i < newLines.length ? 'added' : 'empty'));
+          row.append(diffCell(oldLines[i] ?? null, i < oldLines.length ? hunk.start + i + 1 : null, i < oldLines.length ? '-' : '', i < oldLines.length ? 'removed' : 'empty'),
+            diffCell(newLines[i] ?? null, i < newLines.length ? hunk.start + offset + i + 1 : null, i < newLines.length ? '+' : '', i < newLines.length ? 'added' : 'empty'));
           section.append(row);
         }
       }
@@ -357,7 +362,7 @@ class SourceViewer extends HTMLElement {
   set text(value) { this.model = {text: value}; }
   set model(value) {
     this.data = value;
-    const {text, path, editable, contextEdit, busy} = value;
+    const {text, path, editable, contextEdit, busy, mode} = value;
     const block = node('div', 'source-lines');
     const lines = splitLines(text);
     for (let index = 0; index < Math.max(1, lines.length); index++) {
@@ -366,7 +371,7 @@ class SourceViewer extends HTMLElement {
         if (contextEdit.end > index) { index = contextEdit.end - 1; continue; }
         if (!lines.length) break;
       }
-      const row = node('div', 'source-row'); row.append(node('span', 'line-number', index + 1), code(lines[index] ?? ''));
+      const row = node('div', 'source-row'); row.append(node('span', 'line-number', index + 1), code(lines[index] ?? '', mode));
       if (editable && !busy && !contextEdit) editableLine(row, path, index + 1);
       block.append(row);
     }

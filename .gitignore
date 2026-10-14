@@ -19,6 +19,7 @@ htmlcov/
 /venv/
 /env/
 /build/
+/frontend/node_modules/
 /dist/
 *.egg-info/
 .eggs/

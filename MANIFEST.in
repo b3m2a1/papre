@@ -1,7 +1,9 @@
 include README.md AGENTS.md pyproject.toml run-local.sh
 recursive-include papre/static *.html *.css *.js
+recursive-include papre/static/vendor *.txt
+include frontend/package.json frontend/package-lock.json frontend/editor.js frontend/build.mjs
 recursive-include papre/assets *.svg *.ico *.png
-recursive-include papre/demo *.tex *.bib *.patch
+recursive-include papre/demo *.tex *.bib *.py *.patch
 include papre/demo/.gitignore
 recursive-include tests *.py
 prune .runtime

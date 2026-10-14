@@ -15,6 +15,7 @@ try {
 const layout = $('.app-layout'), sidebar = $('#sidebar'), preview = $('#preview-pane');
 const sidebarSplitter = $('#sidebar-splitter'), previewSplitter = $('#preview-splitter');
 let expanded = false, scrollBeforeExpand = 0, previewVisibilityChosen = false;
+let latexMode = true;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 function save() {
   try { localStorage.setItem(preferenceKey, JSON.stringify(preferences)); } catch { /* Optional persistence. */ }
@@ -46,6 +47,7 @@ function render() {
   previewSplitter.range = {min: 300, max: previewMax, value: previewWidth};
 }
 function setExpanded(value) {
+  if (value && !latexMode) return;
   if (value === expanded) return;
   $('#preview-settings').close(false);
   if (value) {
@@ -60,14 +62,25 @@ $('#toggle-sidebar').addEventListener('click', () => {
   render(); save();
 });
 $('#toggle-preview').addEventListener('click', () => {
+  if (!latexMode) return;
   previewVisibilityChosen = true;
   if (expanded) setExpanded(false);
   $('#preview-settings').close(false);
   preview.hidden = !preview.hidden; render();
 });
 export function revealPreview() {
-  if (previewVisibilityChosen || !preview.hidden) return;
+  if (!latexMode || previewVisibilityChosen || !preview.hidden) return;
   preview.hidden = false; render();
+}
+export function setReviewMode(mode) {
+  latexMode = mode === 'latex';
+  $('#toggle-preview').hidden = !latexMode;
+  if (!latexMode) {
+    setExpanded(false);
+    $('#preview-settings').close(false);
+    preview.hidden = true;
+  }
+  render();
 }
 $('#expand-preview').addEventListener('click', () => setExpanded(!expanded));
 $('#toggle-preview-settings').addEventListener('click', () => {

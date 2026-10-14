@@ -1,0 +1,147 @@
+"""Verify local CodeMirror comments, reconciliation, and archives in a browser."""
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from playwright.sync_api import sync_playwright, expect
+from papre.core import Repository, ReviewStore, git_patch, run_git
+from papre.server import ReviewHTTPServer
+
+
+def main():
+    parent = ROOT / '.runtime/tests'
+    parent.mkdir(parents=True, exist_ok=True)
+    qa = ROOT / '.runtime/qa'
+    qa.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as folder:
+        base = Path(folder)
+        repo = base / 'repo'
+        repo.mkdir()
+        source = 'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n'
+        (repo / 'main.py').write_text(source)
+        (repo / 'main.tex').write_text('\\documentclass{article}\n\\begin{document}\nOriginal text.\n\\end{document}\n')
+        run_git(repo, 'init')
+        run_git(repo, 'add', '.')
+        index = run_git(repo, 'ls-files', '-s').stdout
+        store = ReviewStore(Repository(repo, 'code'), base / 'state', False)
+        server = ReviewHTTPServer(('127.0.0.1', 0), store, state_base=base / 'states', mode='code')
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True, channel='chromium')
+                context = browser.new_context(viewport={'width': 1600, 'height': 1000})
+                page = context.new_page()
+                errors, remote, previews = [], [], []
+                page.on('pageerror', lambda error: errors.append(str(error)))
+                page.on('console', lambda message: errors.append(message.text) if message.type == 'error' else None)
+                def request(request):
+                    url = urlsplit(request.url)
+                    if url.hostname not in {'127.0.0.1', 'localhost'}:
+                        remote.append(request.url)
+                    if url.path.startswith('/api/previews'):
+                        previews.append(request.url)
+                page.on('request', request)
+                page.goto(f'http://127.0.0.1:{server.server_port}')
+
+                def import_patch(title, patch):
+                    page.get_by_role('button', name='Import LLM patch', exact=True).click()
+                    page.locator('#import-title').fill(title)
+                    page.locator('#patch-input').fill(patch)
+                    page.get_by_role('button', name='Add to queue', exact=True).click()
+                    expect(page.locator('#proposal-title')).to_have_text(title)
+
+                import_patch('Editor comments', git_patch({'main.py': (source, source.replace('two\n', 'changed line\nsecond line\n'))}))
+                change = page.locator('article.hunk').first
+                change.get_by_role('button', name='Edit', exact=True).click()
+                editor = change.locator('source-editor')
+                assert editor.locator('.cm-gutters').bounding_box()['x'] < editor.locator('.cm-content').bounding_box()['x']
+                editor.evaluate('element => {element.focus(); element.setSelectionRange(0, element.value.length)}')
+                page.keyboard.press('Meta+/')
+                assert editor.evaluate('element => element.value') == '# changed line\n# second line\n'
+                page.keyboard.press('Meta+/')
+                assert editor.evaluate('element => element.value') == 'changed line\nsecond line\n'
+                page.keyboard.press('Control+/')
+                assert editor.evaluate('element => element.value').startswith('# changed')
+                page.keyboard.press('Meta+z')
+                assert editor.evaluate('element => element.value') == 'changed line\nsecond line\n'
+                page.screenshot(path=str(qa / 'codemirror-update-editor.png'))
+                change.get_by_role('button', name='Save edit', exact=True).click()
+                expect(change.locator('source-editor')).to_have_count(0)
+
+                # The saved baseline supports a true three-way conflict.
+                current = source.replace('two\n', 'Current local edit\n')
+                (repo / 'main.py').write_text(current)
+                if not page.locator('#warning-dialog dialog').is_visible():
+                    page.get_by_role('button', name='Refresh', exact=True).click()
+                if not page.locator('#warning-dialog dialog').is_visible():
+                    page.locator('#queue-list').get_by_role('button').first.click()
+                expect(page.locator('#warning-dialog dialog')).to_be_visible()
+                page.locator('#warning-reconcile').get_by_role('button').click()
+                expect(page.locator('#reconcile-dialog dialog')).to_be_visible()
+                expect(page.locator('#reconcile-save button')).to_be_disabled()
+                current_editor = page.get_by_role('textbox', name='Current main.py', exact=True)
+                expect(current_editor).to_have_attribute('contenteditable', 'false')
+                right = page.get_by_role('textbox', name='Resolve main.py', exact=True)
+                assert current_editor.bounding_box()['x'] + current_editor.bounding_box()['width'] < right.bounding_box()['x'] + 2
+                page.screenshot(path=str(qa / 'reconcile-three-way.png'))
+                page.get_by_role('button', name='Use patch', exact=True).click()
+                expect(page.locator('#reconcile-save button')).to_be_enabled()
+                page.get_by_role('button', name='Save reconciled patch', exact=True).click()
+                expect(page.locator('#reconcile-dialog dialog')).not_to_be_visible()
+                expect(page.locator('#review-counts')).to_contain_text('1 pending')
+                assert (repo / 'main.py').read_text() == current
+                page.locator('article.hunk').first.get_by_role('button', name='Reject', exact=True).click()
+                expect(page.locator('#review-counts')).to_contain_text('1 rejected')
+
+                # Archived patches can be revived as new reviews without removing the archive.
+                page.locator('#archive-list').locator('xpath=..').locator('summary').click()
+                page.locator('#archive-list').get_by_role('button').first.click()
+                expect(page.locator('#archive-dialog dialog')).to_be_visible()
+                archived = (repo / 'review_queue/superseded').glob('*.patch')
+                archived_bytes = {path.name: path.read_bytes() for path in archived}
+                page.locator('#archive-reconcile').get_by_role('button').click()
+                expect(page.locator('#reconcile-dialog dialog')).to_be_visible()
+                for confirm in page.get_by_role('button', name='Confirm target lines', exact=True).all():
+                    if confirm.is_visible():
+                        confirm.click()
+                        expect(page.locator('#reconcile-files')).not_to_have_attribute('inert', '')
+                if page.get_by_role('button', name='Use patch', exact=True).count():
+                    page.get_by_role('button', name='Use patch', exact=True).first.click()
+                expect(page.locator('#reconcile-save button')).to_be_enabled()
+                page.get_by_role('button', name='Save reconciled patch', exact=True).click()
+                expect(page.locator('#reconcile-dialog dialog')).not_to_be_visible()
+                assert all((repo / 'review_queue/superseded' / name).read_bytes() == data for name, data in archived_bytes.items())
+                assert (repo / 'main.py').read_text() == current
+                assert run_git(repo, 'ls-files', '-s').stdout == index
+                assert not remote and not previews, (remote, previews)
+
+                # TeX's shortcut uses percent comments in the shared editor too.
+                page.get_by_role('button', name='Choose repository', exact=True).click()
+                page.locator('#repo-mode').select_option('latex')
+                page.get_by_role('button', name='Attach repository', exact=True).click()
+                original = (repo / 'main.tex').read_text()
+                import_patch('TeX comments', git_patch({'main.tex': (original, original.replace('Original text.', 'First line.\nSecond line.'))}))
+                page.locator('article.hunk').first.get_by_role('button', name='Edit', exact=True).click()
+                editor = page.locator('article.hunk source-editor').first
+                editor.evaluate('element => {element.focus(); element.setSelectionRange(0, element.value.length)}')
+                page.keyboard.press('Meta+/')
+                assert editor.evaluate('element => element.value') == '% First line.\n% Second line.\n'
+                page.keyboard.press('Meta+/')
+                assert editor.evaluate('element => element.value') == 'First line.\nSecond line.\n'
+                assert not errors, errors
+                browser.close()
+                print('CodeMirror comments/undo, three-way reconciliation, archived revival, pending rejection, read-only source, and local-only assets passed.')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
+if __name__ == '__main__':
+    main()

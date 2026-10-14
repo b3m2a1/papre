@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import signal
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from papre.preview import stop_process_tree
-from papre.server import main
+from papre.server import ROOT, main
 from papre.system import available_tools, default_state_dir
 
 
@@ -58,6 +59,45 @@ class SystemTests(unittest.TestCase):
         store.assert_not_called()
         self.assertIn("Paper Patch Review Editor", output.getvalue())
         self.assertIn("PDF preview needs latexmk", output.getvalue())
+
+    def test_code_dependency_check_never_probes_tex_or_creates_state(self):
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["papre", "--mode", "code", "--check"]), \
+             patch("papre.server.shutil.which", return_value="/tools/git") as which, \
+             patch("papre.server.PreviewManager.available", side_effect=AssertionError("TeX probe")), \
+             patch("papre.server.ReviewHTTPServer") as server, \
+             patch("papre.server.ReviewStore") as store, contextlib.redirect_stdout(output):
+            main()
+        which.assert_called_once_with("git")
+        server.assert_not_called()
+        store.assert_not_called()
+        self.assertIn("Git: /tools/git", output.getvalue())
+        self.assertIn("PDF compilation disabled", output.getvalue())
+
+    def test_automatic_dependency_check_uses_only_top_level_tex_files(self):
+        parent = ROOT / '.runtime/tests'
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as folder:
+            repo = Path(folder)
+            (repo / 'docs').mkdir()
+            (repo / 'docs' / 'main.tex').write_text('Nested document.\n')
+            for args in [[], ['--mode', 'auto'], ['--mode', 'code']]:
+                with self.subTest(args=args), patch.object(sys, 'argv', ['papre', '--repo', str(repo), '--check', *args]), \
+                     patch('papre.server.print_tool_status', side_effect=AssertionError('TeX probe')), \
+                     patch('papre.server.shutil.which', return_value='/tools/git') as which, \
+                     patch('papre.server.ReviewHTTPServer') as server, \
+                     patch('papre.server.ReviewStore') as store, contextlib.redirect_stdout(io.StringIO()) as output:
+                    main()
+                    which.assert_called_once_with('git')
+                    server.assert_not_called()
+                    store.assert_not_called()
+                    self.assertIn('PDF compilation disabled', output.getvalue())
+            (repo / 'main.tex').write_text('Top-level document.\n')
+            for args in [[], ['--mode', 'latex']]:
+                with self.subTest(args=args), patch.object(sys, 'argv', ['papre', '--repo', str(repo), '--check', *args]), \
+                     patch('papre.server.print_tool_status') as tools:
+                    main()
+                    tools.assert_called_once_with()
 
     def test_posix_compiler_timeout_stops_process_group(self):
         process = Mock(pid=123)

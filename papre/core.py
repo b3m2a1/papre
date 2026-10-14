@@ -58,7 +58,10 @@ def git_patch(changes: dict[str, tuple[str, str]]) -> str:
 
 
 class Repository:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, mode: str = "latex"):
+        if not isinstance(mode, str) or mode not in {"latex", "code"}:
+            raise ReviewError("Choose LaTeX or code review mode.")
+        self.mode = mode
         self.root = root.resolve(strict=True)
         result = run_git(self.root, "rev-parse", "--show-toplevel")
         if result.returncode or Path(result.stdout.decode().strip()).resolve() != self.root:
@@ -81,7 +84,7 @@ class Repository:
                 raise ReviewError(f"Symlinks are not supported: {name}")
         if not path.resolve().is_relative_to(self.root):
             raise ReviewError("Path escapes the repository.")
-        if source_only and path.suffix.lower() not in SOURCE_SUFFIXES:
+        if source_only and self.mode == "latex" and path.suffix.lower() not in SOURCE_SUFFIXES:
             raise ReviewError("Patches can modify existing .tex, .bib, .sty, .cls, and .bst files.")
         return path
 
@@ -114,6 +117,8 @@ class Repository:
             try:
                 path = self.path(name, source_only)
                 if path.is_file():
+                    if source_only and self.mode == "code":
+                        self.read(name)  # Exclude binary, oversized, and non-LF files from code context.
                     files.append(name)
             except ReviewError:
                 continue
@@ -133,7 +138,7 @@ class ReviewStore:
     def __init__(self, repo: Repository, state: Path, allow_write: bool = False):
         self.repo, self.state, self.allow_write = repo, state.resolve(), allow_write
         if self.state.is_relative_to(repo.root):
-            raise ReviewError("Review state must be outside the manuscript repository.")
+            raise ReviewError("Review state must be outside the attached repository.")
         self.state.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.db = sqlite3.connect(self.state / "reviews.sqlite3", check_same_thread=False)
@@ -219,7 +224,10 @@ class ReviewStore:
                 elif hunk["start"] > index:
                     high = min(high, hunk["start"])
             start, end = index, min(index + 1, len(lines))
-            if scope == "paragraph":
+            if self.repo.mode == "code":
+                radius = 10 if scope == "paragraph" else 100
+                start, end = max(0, index - radius), min(len(lines), index + radius + 1)
+            elif scope == "paragraph":
                 while start > 0 and lines[start - 1].strip():
                     start -= 1
                 while end < len(lines) and lines[end].strip():
@@ -234,7 +242,7 @@ class ReviewStore:
             start, end = max(start, low, index - 199), min(end, high, index + 201)
             return {"path": name, "line": line, "start": start, "end": end,
                     "before": "".join(lines[start:end]), "base_digest": digest(before), "scope": scope,
-                    "proposal": proposal_id, "revision": revision}
+                    "proposal": proposal_id, "revision": revision, "mode": self.repo.mode}
 
     def _source_edit(self, data: dict, proposal: dict | None) -> tuple[str, str, str, list[dict]]:
         name = data.get("path")
@@ -322,7 +330,7 @@ class ReviewStore:
             self._save(proposal, "import")
             return proposal
 
-    def import_patch(self, patch: str, title: str, rationale: str = "") -> dict:
+    def validated_patch(self, patch: str) -> tuple[str, list[str]]:
         if not isinstance(patch, str) or len(patch.encode()) > 8 * MAX_SOURCE:
             raise ReviewError("Patch must be text smaller than 16 MB.")
         # A copied fenced patch is convenient; explanatory prose is not executed.
@@ -360,6 +368,12 @@ class ReviewStore:
             actual_paths = [entry.split("\t", 2)[-1] for entry in parsed.stdout.decode("utf-8").split("\x00") if entry]
             if sorted(actual_paths) != sorted(paths):
                 raise ReviewError("Patch contains unsupported file operations or conflicting path headers.")
+            return patch, paths
+
+    def import_patch(self, patch: str, title: str, rationale: str = "") -> dict:
+        patch, paths = self.validated_patch(patch)
+        with self.lock, tempfile.TemporaryDirectory(prefix="import-", dir=self.state) as folder:
+            sandbox = Path(folder)
             bases = {name: self.repo.read(name) for name in paths}
             for name, text in bases.items():
                 target = sandbox / name
@@ -515,13 +529,14 @@ class ReviewStore:
     def recover(self):
         """Classify an interrupted apply without ever guessing or overwriting files."""
         with self.lock:
+            reader = Repository(self.repo.root, "code")
             for summary in self.list():
                 proposal = self.get(summary["id"])
                 status = proposal["status"]
                 if status not in {"applying", "undoing"}:
                     continue
                 try:
-                    current = {f["path"]: self.repo.read(f["path"]) for f in proposal["files"]}
+                    current = {f["path"]: reader.read(f["path"]) for f in proposal["files"]}
                     before = {f["path"]: f["before"] for f in proposal["files"]}
                     after = proposal["recovery_after"]
                     if current == after:

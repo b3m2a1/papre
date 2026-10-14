@@ -9,6 +9,7 @@ import tempfile
 import uuid
 
 from .core import ReviewError, ReviewStore, digest, timestamp
+from .reconcile import CONFLICT, prepare as prepare_reconciliation
 
 PATCH_SUFFIXES = {".patch", ".diff", ".json"}
 MAX_PATCH = 16 * 1024 * 1024
@@ -358,3 +359,64 @@ class PatchQueue:
 
     def text(self, relative: str) -> str:
         return self._read(self._path(relative))
+
+    def _reconcile_source(self, entry=None, path=None):
+        if entry is not None:
+            if not isinstance(entry, str):
+                raise ReviewError("Invalid queue entry.")
+            row = self.get(entry)
+            if row["status"] in {"processed", "removed"}:
+                raise ReviewError("Choose a queued or superseded patch to reconcile.", 409)
+            self._current(row)
+            proposal = self.store.get(row["proposal"]) if row["proposal"] else None
+            reference = {"entry": entry, "path": row["path"], "hash": row["hash"],
+                         "revision": proposal["revision"] if proposal else None}
+            return reference, row["payload"], proposal, row
+        if not isinstance(path, str) or not path.startswith("superseded/"):
+            raise ReviewError("Choose a superseded patch from the archive.")
+        text = self.text(path)
+        for row in self._rows():
+            if row["path"] == path and row["hash"] == digest(text) and row["proposal"]:
+                return self._reconcile_source(entry=row["id"])
+        return {"entry": None, "path": path, "hash": digest(text), "revision": None}, text, None, None
+
+    def reconcile(self, entry=None, path=None, placements=None):
+        with self.store.lock:
+            reference, text, proposal, row = self._reconcile_source(entry, path)
+            files = prepare_reconciliation(self.store, text, proposal, placements)
+            return {"reference": reference, "title": row["title"] if row else Path(path).stem,
+                    "files": files, "placements": placements or {}}
+
+    def save_reconciliation(self, reference, bases, results, placements=None):
+        if not isinstance(reference, dict) or not isinstance(bases, dict) or not isinstance(results, dict):
+            raise ReviewError("Invalid reconciliation result.")
+        with self.store.lock:
+            fresh, text, previous, row = self._reconcile_source(reference.get("entry"), reference.get("path"))
+            if reference != fresh:
+                raise ReviewError("The patch or review changed during reconciliation. Reopen it.", 409)
+            files = prepare_reconciliation(self.store, text, previous, placements)
+            if set(bases) != {file["path"] for file in files} or set(results) != set(bases):
+                raise ReviewError("Resolve only the files in this patch.")
+            for file in files:
+                if bases[file["path"]] != file["base_digest"]:
+                    raise ReviewError("Source changed during reconciliation. Reopen it.", 409)
+                if any(not hunk["confirmed"] for hunk in file["hunks"]):
+                    raise ReviewError("Confirm the target lines for every ambiguous or missing match.", 409)
+                result = results[file["path"]]
+                if not isinstance(result, str) or CONFLICT.search(result) or re.search(r"(?m)^(?:\|{7} Patch base|>{7} Patch update)", result):
+                    raise ReviewError("Resolve every merge conflict before saving.")
+            title = row["title"] if row else Path(fresh["path"]).stem
+            proposal = self.store.create(results, title, "Reconciled against current source; all changes require review.",
+                                         bases={file["path"]: file["current"] for file in files})
+            if row and not row["path"].startswith("superseded/"):
+                row["proposal"] = proposal["id"]
+                self._sync(row, proposal)
+            else:
+                queued = self.enqueue(self.store.patch(proposal, "all"), title + " — reconciled")
+                row = self.get(queued["id"])
+                row.update(proposal=proposal["id"], status="reviewing", error=None)
+                self._save(row)
+            if previous and previous["status"] == "reviewing":
+                previous.update(status="superseded", revision=previous["revision"] + 1)
+                self.store._save(previous, "reconciled")
+            return {"entry": self._summary(row), "proposal": self._public(proposal), "warning": None}

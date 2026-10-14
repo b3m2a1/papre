@@ -1,11 +1,27 @@
 import {$, $$, node, button} from './components.js';
-import {revealPreview} from './layout.js';
+import {revealPreview, setReviewMode} from './layout.js';
+import {conflicts} from './editor.js';
 let session, entry = null, proposal = null, sourcePath = null, busy = false, lastBuild = null, directory = null;
 let importFilename = null, warningEntry = null, toastTimer, polling = false, opening = 0, buildGeneration = 0, queueGeneration = 0;
 const drafts = new Map(), editing = new Set(), expanded = new Set();
 let previewRun = null, previewRequests = Promise.resolve(), waitingForPreview = false;
 let focusedChange = null, pdfTarget = '';
 let contextEdit = null, sourceText = '', sourceDigest = null, contextGeneration = 0;
+let browserSession = null;
+let reconciliation = null, archivedPath = null, reconcileGeneration = 0;
+const sessionUrl = path => {
+  const url = new URL(path, location.origin);
+  if (browserSession) url.searchParams.set('session', browserSession);
+  return url.pathname + url.search + url.hash;
+};
+async function initializeSession() {
+  let resume = null;
+  try { resume = sessionStorage.getItem('papre.session'); } catch { /* Optional persistence. */ }
+  session = await api('/api/session');
+  session = await api('/api/sessions', {resume});
+  browserSession = session.id;
+  try { sessionStorage.setItem('papre.session', browserSession); } catch { /* Review still works. */ }
+}
 const unsavedEdits = () => drafts.size || contextEdit && (contextEdit.draft ?? contextEdit.before) !== contextEdit.before;
 function toast(message, error = false) {
   $('#toast').textContent = message; $('#toast').classList.toggle('error', error); $('#toast').hidden = false;
@@ -14,7 +30,7 @@ function toast(message, error = false) {
 async function api(path, data) {
   const options = data === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json',
     'X-Review-Token': session.token, ...(session.repo_key ? {'X-Repository-Key': session.repo_key} : {})}, body: JSON.stringify(data)};
-  const response = await fetch(path, options), result = await response.json();
+  const response = await fetch(sessionUrl(path), options), result = await response.json();
   if (!response.ok) { const error = new Error(result.error || `Request failed (${response.status})`); error.status = response.status; throw error; }
   return result;
 }
@@ -29,26 +45,32 @@ const activeEntries = () => session.queue.entries.filter(item => !item.path.incl
 function previewStale() { if (lastBuild && !previewRun) $('#build-badge').textContent = 'Recompile to update'; }
 async function refreshSession() {
   const next = await api('/api/session');
-  const changedRepo = session && session.repo_key !== next.repo_key;
+  const changedRepo = session && (session.repo_key !== next.repo_key || session.mode !== next.mode);
   session = next;
   if (changedRepo) { invalidatePreview(); waitingForPreview = false; entry = proposal = sourcePath = null; contextEdit = null; contextGeneration++; drafts.clear(); editing.clear(); expanded.clear(); lastBuild = null; clearPreview(); }
   $('#repo-path').textContent = session.repo?.root || 'No repository selected';
   $('#branch').textContent = session.repo?.branch || '';
   $('#repo-state').textContent = session.repo ? (session.repo.dirty ? 'Modified' : 'Clean') : '';
+  $('#review-mode').textContent = session.mode === 'code' ? 'Code review' : 'LaTeX review';
+  setReviewMode(session.mode);
+  $('#patch-input').placeholder = session.mode === 'code' ? '--- a/src/main.py\n+++ b/src/main.py\n@@ -1 +1 @@\n-return 0\n+return 1' :
+    '--- a/main.tex\n+++ b/main.tex\n@@ -1 +1 @@\n-Original text\n+Updated text';
   for (const id of ['import-open', 'context-open', 'git-open']) $('#' + id).disabled = !session.repo;
   $('#demo-patch').hidden = !session.demo;
   const selected = $('#main-file').value; $('#main-file').replaceChildren();
-  for (const file of session.files.filter(path => path.endsWith('.tex'))) {
-    const option = node('option', '', file); option.value = file; $('#main-file').append(option);
+  if (session.mode === 'latex') {
+    for (const file of session.files.filter(path => path.endsWith('.tex'))) {
+      const option = node('option', '', file); option.value = file; $('#main-file').append(option);
+    }
+    $('#main-file').value = session.files.includes(selected) ? selected : session.main;
+    for (const option of $$('#engine option')) option.disabled = !session.compiler.engines.includes(option.value);
+    if (!session.compiler.engines.includes($('#engine').value)) $('#engine').value = session.compiler.engines[0] || 'pdflatex';
+    $('#compiler-status').textContent = 'Detected engines: ' + (session.compiler.engines.join(', ') || 'none') +
+      '. latexmk: ' + (session.compiler.latexmk ? 'available' : 'not found') + '.';
+    $('#latex-install').href = session.compiler.installation.url;
+    $('#latex-install').textContent = session.compiler.can_compile ? 'LaTeX setup help' : session.compiler.installation.title;
+    $('#latex-install').title = session.compiler.installation.text;
   }
-  $('#main-file').value = session.files.includes(selected) ? selected : session.main;
-  for (const option of $$('#engine option')) option.disabled = !session.compiler.engines.includes(option.value);
-  if (!session.compiler.engines.includes($('#engine').value)) $('#engine').value = session.compiler.engines[0] || 'pdflatex';
-  $('#compiler-status').textContent = 'Detected engines: ' + (session.compiler.engines.join(', ') || 'none') +
-    '. latexmk: ' + (session.compiler.latexmk ? 'available' : 'not found') + '.';
-  $('#latex-install').href = session.compiler.installation.url;
-  $('#latex-install').textContent = session.compiler.can_compile ? 'LaTeX setup help' : session.compiler.installation.title;
-  $('#latex-install').title = session.compiler.installation.text;
   renderNav(); previewHint();
 }
 function renderNav() {
@@ -68,7 +90,7 @@ function renderNav() {
   $('#archive-count').textContent = session.queue.archives.length; $('#archive-list').replaceChildren();
   for (const archive of session.queue.archives) {
     const control = button(archive.name, async () => {
-      try { $('#archived-text').textContent = (await api('/api/queue/text?path=' + encodeURIComponent(archive.path))).text;
+      try { archivedPath = archive.path; $('#archived-text').textContent = (await api('/api/queue/text?path=' + encodeURIComponent(archive.path))).text;
         $('#archive-dialog').showModal(); } catch (error) { toast(error.message, true); }
     }, 'nav'); $('#archive-list').append(control);
   }
@@ -115,7 +137,9 @@ function renderReview() {
   if (!proposal) {
     const empty = node('p', 'empty-state', entry?.error || 'Add a patch to review_queue or choose one from the list.');
     $('#changes').append(empty);
-    if (entry?.error) $('#changes').append(button('Archive', () => archiveEntry(entry.id)));
+    if (entry?.error) {
+      $('#changes').append(button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id)));
+    }
     return;
   }
   const counts = proposal.counts;
@@ -124,21 +148,21 @@ function renderReview() {
   $('#reject-all').disabled = !active || !counts.pending || busy || Boolean(contextEdit);
   if (!valid) {
     const warning = node('div', 'form-error', entry.error || 'This patch cannot apply to the current repository.');
-    warning.append(button('Archive', () => archiveEntry(entry.id))); $('#changes').append(warning);
+    warning.append(button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id))); $('#changes').append(warning);
   }
   for (const file of proposal.files) {
     const diff = node('review-diff'); $('#changes').append(diff);
     diff.model = {file, context: $('#context-size').value, active, busy: busy || Boolean(contextEdit), savingSource: busy,
-      drafts, editing, expanded, contextEdit, locations: previewLocations()};
+      drafts, editing, expanded, contextEdit, mode: session.mode, locations: previewLocations()};
   }
   $('#apply').hidden = proposal.status !== 'reviewing'; $('#undo').hidden = proposal.status !== 'applied';
   $('#apply').disabled = !active || busy || !session.allow_write || counts.pending > 0 || counts.accepted === 0 || drafts.size > 0 || Boolean(contextEdit);
   $('#undo').disabled = busy || !session.allow_write || Boolean(contextEdit);
-  $('#export-patch').href = `/api/proposals/${proposal.id}/patch?selection=accepted`;
+  $('#export-patch').href = sessionUrl(`/api/proposals/${proposal.id}/patch?selection=accepted`);
   $('#apply-summary').textContent = proposal.status === 'applied' ? 'Accepted changes applied' : proposal.status === 'undone' ? 'Apply undone' :
     counts.pending ? `${counts.pending} changes remain` : counts.accepted ? `${counts.accepted} accepted changes · moved to processed` : 'All changes rejected · moved to processed';
   $('#apply-note').textContent = drafts.size || contextEdit ? 'Save or cancel your update edit.' : !session.allow_write ? 'Apply is disabled. Enable it when attaching the repository.' :
-    proposal.status === 'reviewing' ? 'Review decisions are saved. Manuscript source changes only when you click Apply.' : 'Review history is retained.';
+    proposal.status === 'reviewing' ? 'Review decisions are saved. Repository source changes only when you click Apply.' : 'Review history is retained.';
   previewHint();
   updatePdfLocations();
 }
@@ -147,10 +171,11 @@ $('#changes').addEventListener('open-source', event => {
 });
 $('#changes').addEventListener('draft-change', () => { $('#apply').disabled = true; $('#apply-note').textContent = 'Save or cancel your update edit.'; });
 $('#changes').addEventListener('review-action', event => {
+  if (busy) return;
   const {action, id, decision, new: update} = event.detail;
   const hunk = hunks().find(h => h.id === id);
   if (action === 'preview-section') scrollToPdf(id);
-  else if (action === 'edit') { if (contextEdit) return; editing.add(id); renderReview(); $(`article[data-hunk="${id}"] textarea`)?.focus(); }
+  else if (action === 'edit') { if (contextEdit) return; editing.add(id); renderReview(); $(`article[data-hunk="${id}"] source-editor`)?.focus(); }
   else if (action === 'cancel') { editing.delete(id); drafts.delete(id); renderReview(); }
   else if (action === 'save') updateDecisions([{id, new: update, decision: update === hunk.new ? hunk.decision : 'pending'}]);
   else if (action === 'decision') updateDecisions([{id, decision, ...(drafts.has(id) ? {new: drafts.get(id)} : {})}]);
@@ -158,6 +183,7 @@ $('#changes').addEventListener('review-action', event => {
 async function updateDecisions(decisions) {
   if (busy || contextEdit) return; busy = true; queueGeneration++;
   invalidatePreview();
+  renderReview();
   try {
     const result = await api(`/api/queue/${entry.id}/review`, {revision: proposal.revision, decisions});
     entry = result.entry; proposal = result.proposal;
@@ -210,6 +236,98 @@ $('#skip').addEventListener('click', () => skipEntry(entry.id).catch(error => to
 $('#next').addEventListener('click', () => { if (safeNavigate()) nextEntry().catch(error => toast(error.message, true)); });
 $('#warning-skip').addEventListener('click', () => skipEntry(warningEntry).catch(error => toast(error.message, true)));
 $('#warning-archive').addEventListener('click', () => archiveEntry(warningEntry));
+$('#warning-reconcile').addEventListener('click', () => startReconciliation({entry: warningEntry}));
+$('#archive-reconcile').addEventListener('click', () => startReconciliation({path: archivedPath}));
+async function startReconciliation(source) {
+  if (busy || !safeNavigate()) return;
+  const generation = ++reconcileGeneration, repo = session.repo_key;
+  busy = true; renderReview();
+  try {
+    const plan = await api('/api/reconcile', source);
+    if (generation !== reconcileGeneration || repo !== session.repo_key) return;
+    reconciliation = {...plan, source, repo};
+    $('#warning-dialog').close(); $('#archive-dialog').close();
+    $('#reconcile-error').hidden = true; renderReconciliation(); $('#reconcile-dialog').showModal();
+  } catch (error) { toast(error.message, true); }
+  finally { busy = false; renderReview(); reconciliationStatus(); }
+}
+function reconciliationStatus() {
+  if (!reconciliation) return;
+  const targets = reconciliation.files.reduce((count, file) => count + file.hunks.filter(hunk => !hunk.confirmed).length, 0);
+  const remaining = reconciliation.files.reduce((count, file) => count + conflicts(file.result).length, 0);
+  const changed = reconciliation.files.some(file => file.result !== file.current);
+  $('#reconcile-status').textContent = targets ? `${targets} target ranges need confirmation.` : remaining ?
+    `${remaining} conflicts remain. Choose a side or edit the resolved update.` : changed ?
+      'Ready to save as pending changes for review.' : 'No changes remain relative to current source.';
+  $('#reconcile-save').disabled = busy || Boolean(targets || remaining) || !changed;
+}
+function renderReconciliation() {
+  $('#reconcile-files').replaceChildren();
+  for (const file of reconciliation.files) {
+    const section = node('section', 'reconcile-file'); section.append(node('h3', '', file.path), node('p', 'muted', file.method));
+    for (const hunk of file.hunks) {
+      const region = node('details', 'reconcile-target'); region.open = !hunk.confirmed;
+      region.append(node('summary', '', hunk.confirmed ?
+        `${hunk.exact ? 'Patch context matched' : 'Target confirmed'} at line ${hunk.start + 1} (originally ${hunk.original_line})` :
+        `Confirm target for change ${Number(hunk.id.slice(1)) + 1}: ${hunk.candidates.length ? 'multiple matching locations' : 'context differs'}`));
+      region.append(node('pre', 'reconcile-context', hunk.old));
+      const controls = node('div', 'control-row');
+      const start = node('input'), length = node('input'); start.type = length.type = 'number';
+      start.min = '1'; start.value = hunk.start + 1; length.min = '0'; length.value = hunk.end - hunk.start;
+      for (const [label, input] of [['Start line', start], ['Lines to replace', length]]) {
+        const field = node('ui-field'); field.setAttribute('label', label); field.append(input); controls.append(field);
+      }
+      const locate = button('Confirm target lines', async () => {
+        if (busy || !reconciliation) return;
+        const next = {start: Number(start.value) - 1, end: Number(start.value) - 1 + Number(length.value)};
+        const edited = file.result !== file.initial;
+        if (edited && !confirm('Changing target lines rebuilds this file’s update. Discard its resolution edits?')) return;
+        const previous = reconciliation, generation = ++reconcileGeneration;
+        busy = true; $('#reconcile-files').inert = true; locate.disabled = true; reconciliationStatus(); $('#reconcile-error').hidden = true;
+        try {
+          const placements = {...previous.placements, [hunk.id]: next};
+          const plan = await api('/api/reconcile', {...previous.source, placements});
+          if (generation !== reconcileGeneration || previous.repo !== session.repo_key) return;
+          if (JSON.stringify(plan.reference) !== JSON.stringify(previous.reference) || plan.files.some(item =>
+            previous.files.find(old => old.path === item.path)?.base_digest !== item.base_digest)) {
+            throw new Error('Source or patch changed. Cancel and reopen reconciliation.');
+          }
+          for (const item of plan.files) {
+            if (item.path !== file.path) item.result = previous.files.find(old => old.path === item.path).result;
+          }
+          reconciliation = {...plan, source: previous.source, repo: previous.repo}; renderReconciliation();
+        } catch (error) { $('#reconcile-error').textContent = error.message; $('#reconcile-error').hidden = false; }
+        finally { busy = false; $('#reconcile-files').inert = false; locate.disabled = false; reconciliationStatus(); }
+      });
+      controls.append(locate); region.append(controls);
+      if (hunk.candidates.length > 1) region.append(node('p', 'muted', 'Matching start lines: ' + hunk.candidates.join(', ')));
+      section.append(region);
+    }
+    file.initial = file.result;
+    const editor = node('reconcile-editor'); section.append(editor); editor.model = file;
+    editor.addEventListener('input', reconciliationStatus); $('#reconcile-files').append(section);
+  }
+  reconciliationStatus();
+}
+$('#reconcile-cancel').addEventListener('click', () => { if (!busy) $('#reconcile-dialog').close(); });
+$('#reconcile-dialog').control.addEventListener('close', () => {
+  reconciliation = null; reconcileGeneration++; $('#reconcile-files').replaceChildren();
+});
+$('#reconcile-save').addEventListener('click', async () => {
+  if (busy || !reconciliation || reconciliation.repo !== session.repo_key) return;
+  const plan = reconciliation; busy = true; $('#reconcile-files').inert = true; reconciliationStatus(); $('#reconcile-error').hidden = true;
+  try {
+    const result = await api('/api/reconcile/save', {reference: plan.reference, placements: plan.placements,
+      bases: Object.fromEntries(plan.files.map(file => [file.path, file.base_digest])),
+      results: Object.fromEntries(plan.files.map(file => [file.path, file.result]))});
+    entry = result.entry; proposal = result.proposal; sourcePath = null;
+    $('#reconcile-dialog').close(); queueGeneration++; invalidatePreview();
+    sessionStorage.setItem('review-entry:' + session.repo_key, entry.id);
+    $('#preview-selection').value = 'proposed'; await refreshSession(); renderReview(); warmPreview();
+    toast('Reconciled patch saved. All changes are pending for review.');
+  } catch (error) { $('#reconcile-error').textContent = error.message; $('#reconcile-error').hidden = false; }
+  finally { busy = false; $('#reconcile-files').inert = false; renderReview(); reconciliationStatus(); }
+});
 $('#context-size').addEventListener('change', renderReview);
 async function showSource(path) {
   const generation = ++contextGeneration, repo = session.repo_key;
@@ -220,11 +338,11 @@ async function showSource(path) {
   $('#source-title').textContent = path; renderSource(); renderNav();
 }
 function renderSource() {
-  $('#source-text').model = {text: sourceText, path: sourcePath, editable: Boolean(session.repo), contextEdit, busy};
+  $('#source-text').model = {text: sourceText, path: sourcePath, editable: Boolean(session.repo), contextEdit, busy, mode: session.mode};
 }
 function renderEditorView() { if (sourcePath) renderSource(); else renderReview(); }
 function focusSourceEditor() {
-  const input = $('source-region-editor textarea');
+  const input = $('source-region-editor source-editor');
   if (!input || !contextEdit) return;
   input.closest('source-region-editor').scrollIntoView({block: 'center'}); input.focus({preventScroll: true});
   const position = contextEdit.before.split('\n').slice(0, contextEdit.line - contextEdit.start - 1).join('\n').length;
@@ -243,7 +361,7 @@ async function beginSourceEdit(path, line, scope = 'paragraph', expectedDigest =
     busy = false;
     if (region.hunk) {
       contextEdit = null; sourcePath = null; editing.add(region.hunk); renderReview(); renderNav(); focusReviewSection(region.hunk);
-      $(`article[data-hunk="${region.hunk}"] textarea`)?.focus(); return;
+      $(`article[data-hunk="${region.hunk}"] source-editor`)?.focus(); return;
     }
     contextEdit = {...region, entry: current ? entry.id : null};
     renderEditorView(); focusSourceEditor();
@@ -288,6 +406,12 @@ function renderDirectory(listing) {
   $('#directory-path').value = directory.path; $('#directory-up').disabled = !directory.parent;
   $('#attach-repo').disabled = !directory.is_repo;
   $('#directory-status').textContent = directory.is_repo ? 'This directory is a Git repository. Attaching creates review_queue, processed, and superseded if needed.' : 'Open a directory containing a Git repository.';
+  $('#repo-mode option[value="auto"]').textContent = directory.is_repo ?
+    `Automatic — ${directory.detected_mode === 'latex' ? 'LaTeX / PDF' : 'Code'}` : 'Automatic';
+  $('#repo-mode-note').textContent = directory.is_repo ?
+    (directory.detected_mode === 'latex' ? 'Automatic uses LaTeX / PDF: this repository has a top-level .tex file.' :
+      'Automatic uses Code: no top-level .tex files. Select LaTeX / PDF manually for a document in a subfolder.') :
+    'Automatic uses LaTeX / PDF when the repository root contains .tex files, otherwise Code.';
   $('#directory-list').replaceChildren();
   for (const folder of directory.directories) {
     const control = button(folder.name, () => browseDirectory(folder.path).catch(error => repoError(error.message)), 'nav');
@@ -305,6 +429,7 @@ function repoError(message) { $('#repo-error').textContent = message; $('#repo-e
 async function chooseRepo() {
   if (!safeNavigate()) return;
   $('#repo-error').hidden = true; $('#repo-write').checked = session.allow_write;
+  $('#repo-mode').value = session.mode_preference || 'auto';
   $('#repo-dialog').showModal(); await browseDirectory(session.repo?.root || session.browse_start || session.browse_root);
 }
 $('#choose-repo').addEventListener('click', () => chooseRepo().catch(error => repoError(error.message)));
@@ -330,7 +455,7 @@ $('#attach-repo').addEventListener('click', async () => {
   queueGeneration++;
   $('#attach-repo').disabled = true; $('#repo-error').hidden = true;
   try {
-    session = await api('/api/repository', {path: directory.path, allow_write: $('#repo-write').checked});
+    session = await api('/api/repository', {path: directory.path, allow_write: $('#repo-write').checked, mode: $('#repo-mode').value});
     entry = proposal = sourcePath = lastBuild = null; contextEdit = null; contextGeneration++; buildGeneration++; drafts.clear(); editing.clear(); expanded.clear();
     $('#pdf-pages').hidden = $('#pdf-frame').hidden = $('#open-pdf').hidden = $('#pdf-zoom-control').hidden = true;
     $('#build-warning').hidden = true;
@@ -346,7 +471,7 @@ $('#patch-file').addEventListener('change', async event => {
   importFilename = file.name; $('#patch-input').value = await file.text();
 });
 $('#demo-patch').addEventListener('click', async () => {
-  try { $('#patch-input').value = (await api('/api/demo-patch')).patch; $('#import-title').value = 'Example manuscript edits'; importFilename = null; }
+    try { $('#patch-input').value = (await api('/api/demo-patch')).patch; $('#import-title').value = session.mode === 'code' ? 'Example code edits' : 'Example manuscript edits'; importFilename = null; }
   catch (error) { toast(error.message, true); }
 });
 $('#import-submit').addEventListener('click', async () => {
@@ -365,7 +490,8 @@ $('#context-open').addEventListener('click', () => {
   $('#context-files').replaceChildren(); $('#context-fallback').hidden = true;
   for (const file of session.files) {
     const label = node('label'), input = node('input'); input.type = 'checkbox'; input.value = file;
-    input.checked = file === $('#main-file').value || file.endsWith('.bib'); label.append(input, document.createTextNode(file)); $('#context-files').append(label);
+    input.checked = session.mode === 'code' ? file === sourcePath || proposal?.files.some(item => item.path === file) :
+      file === $('#main-file').value || file.endsWith('.bib'); label.append(input, document.createTextNode(file)); $('#context-files').append(label);
   }
   $('#context-dialog').showModal();
 });
@@ -394,6 +520,7 @@ $('#refresh').addEventListener('click', async () => {
 });
 function previewHint() {
   if (!session) return;
+  if (session.mode === 'code') { $('#compile').disabled = true; return; }
   const selection = $('#preview-selection').value, requires = selection !== 'working';
   $('#compile').disabled = !session.repo || !session.compiler.latexmk || !session.compiler.engines.length || !$('#main-file').value ||
     waitingForPreview || (requires && (!proposal || proposal.status !== 'reviewing' || entry?.status === 'invalid'));
@@ -408,7 +535,7 @@ $('#pdf-zoom').addEventListener('change', () => {
   if ($('#pdf-zoom').value !== 'fit') $('#pdf-pages').classList.add('zoom-' + $('#pdf-zoom').value);
 });
 function previewOptions() {
-  if (!session?.repo || !session.compiler.can_compile || !$('#main-file').value) return null;
+  if (!session?.repo || session.mode === 'code' || !session.compiler.can_compile || !$('#main-file').value) return null;
   const selection = $('#preview-selection').value;
   if (selection !== 'working' && (!proposal || proposal.status !== 'reviewing' || entry?.status === 'invalid')) return null;
   return {main: $('#main-file').value, engine: $('#engine').value, selection,
@@ -421,8 +548,8 @@ function invalidatePreview() {
 function cancelBackgroundPreview() {
   invalidatePreview(); waitingForPreview = false; $('#compile').label = 'Compile preview'; previewHint();
   const repository = session?.repo_key;
-  if (repository) previewRequests = previewRequests.catch(() => {}).then(() => {
-    if (session.repo_key === repository && !previewRun) return api('/api/previews/cancel', {});
+  if (repository && session.mode === 'latex') previewRequests = previewRequests.catch(() => {}).then(() => {
+    if (session.repo_key === repository && session.mode === 'latex' && !previewRun) return api('/api/previews/cancel', {});
   }).catch(() => {});
 }
 function warmPreview() {
@@ -532,6 +659,7 @@ function selectPdfViewer() {
   if (!pages && $('#pdf-frame').getAttribute('src') !== url) $('#pdf-frame').src = url;
 }
 function previewLocations() {
+  if (session?.mode === 'code') return {};
   const current = lastBuild && lastBuild.pdf && lastBuild.proposal === proposal?.id && lastBuild.revision === proposal?.revision &&
     lastBuild.main === $('#main-file').value && lastBuild.selection === $('#preview-selection').value &&
     lastBuild.engine === $('#engine').value && lastBuild.strict === $('#compile-strict').checked;
@@ -627,7 +755,7 @@ setInterval(async () => {
   finally { polling = false; }
 }, 2500);
 (async () => {
-  try { await refreshSession(); const saved = sessionStorage.getItem('review-entry:' + session.repo_key);
+  try { await initializeSession(); await refreshSession(); const saved = sessionStorage.getItem('review-entry:' + session.repo_key);
     const first = session.queue.entries.find(item => item.id === saved && item.status !== 'superseded') || activeEntries()[0];
     if (first) await openEntry(first.id); else renderReview();
     if (!session.repo) await chooseRepo();

@@ -1,5 +1,6 @@
 """Real-browser verification of the review queue using disposable draft files."""
 from pathlib import Path
+from urllib.parse import urlsplit
 import re
 import shutil
 import sys
@@ -50,7 +51,7 @@ def main():
                 preview_jobs = []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 def record_preview(response):
-                    if response.url.endswith("/api/previews") and response.request.method == "POST" and response.status == 202:
+                    if urlsplit(response.url).path == "/api/previews" and response.request.method == "POST" and response.status == 202:
                         preview_jobs.append(response.json())
                 page.on("response", record_preview)
                 page.goto(f"http://127.0.0.1:{server.server_port}")
@@ -94,6 +95,7 @@ def main():
                 page.locator("#repo-write").check()
                 page.get_by_role("button", name="Attach repository", exact=True).click()
                 expect(page.locator("#repo-dialog dialog")).not_to_be_visible()
+                review_session = server.sessions[page.evaluate("sessionStorage.getItem('papre.session')")]
                 assert (queue / "processed").is_dir() and (queue / "superseded").is_dir()
                 assert page.evaluate("getComputedStyle(document.body).backgroundColor") in ["rgba(0, 0, 0, 0)", "rgb(255, 255, 255)"]
                 assert page.evaluate("getComputedStyle(document.documentElement).backgroundColor") == "rgb(255, 255, 255)"
@@ -139,7 +141,7 @@ def main():
                 expect(page.locator("#preview-pane")).to_be_visible()
                 expect(page.locator("#pdf-frame")).to_be_visible()
                 expect(page.locator("#preview-settings")).not_to_be_visible()
-                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == server.previews.latest
+                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == review_session.previews.latest
                 expect(page.locator("#expand-preview button")).to_have_attribute("title", "Expand PDF")
                 expect(page.locator("#expand-preview svg")).to_be_visible()
                 assert page.locator("#expand-preview").bounding_box()["width"] < 45
@@ -148,11 +150,11 @@ def main():
                 assert (queue / "Example-manuscript-edits.patch").read_text() == original_patch
                 assert (repo_path / "main.tex").read_text() == before
                 expect(page.locator('.hunk .change-location').first).to_contain_text('PDF p. 1')
-                job = server.previews.get(server.previews.latest)
+                job = review_session.previews.get(review_session.previews.latest)
                 assert all(change['highlighted'] for change in job['changes'])
                 assert [change['page'] for change in job['changes']] == [1, 1, 2]
                 page.locator('.hunk').first.get_by_role('button', name='Scroll to Section', exact=True).click()
-                expect(page.locator('#pdf-frame')).to_have_attribute('src', job['pdf'] + '#page=1')
+                expect(page.locator('#pdf-frame')).to_have_attribute('src', job['pdf'] + '?session=' + review_session.id + '#page=1')
                 expect(page.locator('#pdf-location')).to_contain_text('source ¶')
                 # The native viewer remains default; the image alternative supports reverse navigation.
                 open_settings()
@@ -178,10 +180,12 @@ def main():
                     return page.locator(selector).first.bounding_box()["width"]
 
                 def drag(selector, delta):
+                    page.locator(selector).hover(position={"x": 4, "y": 160})
                     box = page.locator(selector).bounding_box()
                     x, y = box["x"] + box["width"] / 2, box["y"] + 160
                     page.mouse.move(x, y)
                     page.mouse.down()
+                    expect(page.locator('body')).to_have_class(re.compile('resizing-panels'))
                     page.mouse.move(x + delta, y, steps=8)
                     page.mouse.up()
                     assert "resizing-panels" not in page.locator("body").get_attribute("class")
@@ -206,9 +210,11 @@ def main():
                 page.locator("#preview-splitter").press("End")
                 assert width(".review-pane") >= 359
                 page.set_viewport_size({"width": 1024, "height": 1100})
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
                 assert width(".review-pane") >= 359
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
                 page.set_viewport_size({"width": 1600, "height": 1100})
+                page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
                 page.locator("#preview-splitter").press("Home")
                 drag("#preview-splitter", -400)
                 assert abs(width("#preview-pane") - 700) < 2
@@ -254,12 +260,12 @@ def main():
                 assert "coupling term" in final_path.read_text()
                 expect(page.locator("#build-badge")).to_contain_text("Ready", timeout=45000)
                 expect(page.locator("#preview-pane")).not_to_be_visible()
-                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == server.previews.latest
-                latest = server.previews.get(server.previews.latest)
-                assert latest["revision"] == server.store.get(latest["proposal"])["revision"]
-                assert "higher" not in (server.previews.root / latest["id"] / "source/main.tex").read_text()
-                assert (server.previews.root / latest["id"] / "source/main.tex").read_text() != before
-                assert any(job["status"] == "cancelled" for job in server.previews.jobs.values())
+                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == review_session.previews.latest
+                latest = review_session.previews.get(review_session.previews.latest)
+                assert latest["revision"] == review_session.store.get(latest["proposal"])["revision"]
+                assert "higher" not in (review_session.previews.root / latest["id"] / "source/main.tex").read_text()
+                assert (review_session.previews.root / latest["id"] / "source/main.tex").read_text() != before
+                assert any(job["status"] == "cancelled" for job in review_session.previews.jobs.values())
 
                 # Persistence and compilation from an isolated accepted-changes snapshot.
                 page.reload()
@@ -272,15 +278,15 @@ def main():
                 show_preview()
                 assert abs(width("#preview-pane") - 700) < 2
                 expect(page.locator("#compiler-status")).to_contain_text("pdflatex")
-                expect(page.locator("#latex-install")).to_have_attribute("href", server.session()["compiler"]["installation"]["url"])
+                expect(page.locator("#latex-install")).to_have_attribute("href", server.session(review_session)["compiler"]["installation"]["url"])
                 open_settings()
                 page.locator("#preview-selection").select_option("accepted")
                 expect(page.locator("#build-badge")).to_contain_text("Ready", timeout=45000)
-                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == server.previews.latest
-                warmed_id = server.previews.latest
+                assert page.locator("#pdf-frame").get_attribute("src").split('/')[-2] == review_session.previews.latest
+                warmed_id = review_session.previews.latest
                 compile_preview()
                 expect(page.locator("#build-badge")).to_contain_text("Ready", timeout=45000)
-                assert server.previews.latest == warmed_id, "Compile preview must reuse the prepared PDF"
+                assert review_session.previews.latest == warmed_id, "Compile preview must reuse the prepared PDF"
                 expect(page.locator("#pdf-frame")).to_be_visible()
                 expect(page.locator("#pdf-frame")).to_have_attribute("src", page.locator("#open-pdf").get_attribute("href"))
                 expect(page.locator("#pdf-pages")).not_to_be_visible()
@@ -326,11 +332,11 @@ def main():
                 expect(page.locator("#preview-settings")).not_to_be_visible()
                 page.get_by_role("button", name="Restore split view", exact=True).click()
                 expect(page.locator("#expand-preview button")).to_have_attribute("title", "Expand PDF")
-                viewer_build = server.previews.latest
+                viewer_build = review_session.previews.latest
                 open_settings()
                 page.locator("#pdf-viewer").select_option("pages")
                 page.get_by_role("button", name="Compilation settings", exact=True).click()
-                assert server.previews.latest == viewer_build, "Switching viewers must not recompile"
+                assert review_session.previews.latest == viewer_build, "Switching viewers must not recompile"
                 expect(page.locator("#pdf-pages img").first).to_be_visible()
                 page.wait_for_function("document.querySelector('#pdf-pages img')?.naturalWidth > 0")
                 response = context.request.get(f"http://127.0.0.1:{server.server_port}" + page.locator("#open-pdf").get_attribute("href"))
@@ -459,8 +465,8 @@ def main():
                 expect(page.locator('#review-counts')).to_contain_text('1 accepted')
                 page.locator('article.hunk').nth(1).get_by_role('button', name='Reject', exact=True).click()
                 expect(page.locator('#review-counts')).to_contain_text('1 rejected')
-                review_id = next(row['proposal'] for row in server.queue._rows() if row['path'] == 'External.patch')
-                current = server.store.get(review_id)
+                review_id = next(row['proposal'] for row in review_session.queue._rows() if row['path'] == 'External.patch')
+                current = review_session.store.get(review_id)
                 original_ids = {h['id']: h['decision'] for f in current['files'] for h in f['hunks']}
                 source_line = next(i + 1 for i, text in enumerate(before.splitlines()) if text.startswith('This document contains'))
                 line = page.locator(f'.diff-cell.editable-source[data-source-line="{source_line}"]')
@@ -468,24 +474,24 @@ def main():
                 editor = page.locator('source-region-editor')
                 expect(editor).to_be_visible()
                 expect(editor.locator('.region-original textarea')).to_have_count(0)
-                original_region = editor.get_by_role('textbox').input_value()
+                original_region = editor.locator('source-editor').evaluate('element => element.value')
                 editor.get_by_role('textbox').fill(original_region.replace('This document', 'A discarded document'))
                 expect(page.locator('#accept-all button')).to_be_disabled()
                 editor.get_by_role('button', name='Cancel edit', exact=True).click()
                 expect(editor).to_have_count(0)
-                assert server.store.get(review_id)['revision'] == current['revision']
+                assert review_session.store.get(review_id)['revision'] == current['revision']
                 line.press('Enter')
                 editor.get_by_role('button', name='Edit section', exact=True).click()
                 expect(editor.get_by_role('button', name='Edit section', exact=True)).to_have_count(0)
                 expect(editor).to_contain_text('new changes')
-                original_region = editor.get_by_role('textbox').input_value()
+                original_region = editor.locator('source-editor').evaluate('element => element.value')
                 editor.get_by_role('textbox').fill(original_region.replace('This document contains', 'This demonstration contains'))
                 page.screenshot(path=str(qa / 'edit-surrounding-source.png'), full_page=True)
                 prior_patch = (queue / 'External.patch').read_text()
                 editor.get_by_role('button', name='Save as patch', exact=True).click()
                 expect(page.locator('article.hunk')).to_have_count(4)
                 expect(editor).to_have_count(0)
-                current = server.store.get(review_id)
+                current = review_session.store.get(review_id)
                 saved_ids = {h['id']: h['decision'] for f in current['files'] for h in f['hunks']}
                 assert all(saved_ids[key] == decision for key, decision in original_ids.items())
                 assert any(p.read_text() == prior_patch for p in (queue / 'superseded').glob('*.patch'))
@@ -495,19 +501,19 @@ def main():
                 expect(page.locator('#build-badge')).to_contain_text('Ready', timeout=45000)
 
                 # A rendered PDF click outside every hunk also opens the source editor.
-                job = server.previews.get(server.previews.latest)
+                job = review_session.previews.get(review_session.previews.latest)
                 open_settings()
                 page.locator('#pdf-viewer').select_option('pages')
                 page.get_by_role('button', name='Compilation settings', exact=True).click()
                 target_line = next(i + 1 for i, text in enumerate(before.splitlines()) if text.startswith('The model uses'))
-                records = server.previews._sync(job, ['view', '-i', f'{target_line + job["line_offsets"].get("main.tex", 0)}:0:{server.previews.root / job["id"] / "source/main.tex"}', '-o', str(server.previews.pdf(job['id']))])
+                records = review_session.previews._sync(job, ['view', '-i', f'{target_line + job["line_offsets"].get("main.tex", 0)}:0:{review_session.previews.root / job["id"] / "source/main.tex"}', '-o', str(review_session.previews.pdf(job['id']))])
                 location = next(r for r in records if float(r.get('H', '0')) > 0 and float(r.get('W', '0')) > 0)
                 image = page.locator(f'#pdf-pages img[data-page="{location["Page"]}"]')
                 image.evaluate('image => image.decode()')
                 factor = image.bounding_box()['width'] / image.evaluate('image => image.naturalWidth') * 120 / 72
                 image.dblclick(position={'x': (float(location['x']) + 4) * factor, 'y': (float(location['y']) - 2) * factor})
                 expect(editor).to_be_visible()
-                assert 'illustrative temperature' in editor.get_by_role('textbox').input_value()
+                assert 'illustrative temperature' in editor.locator('source-editor').evaluate('element => element.value')
                 editor.get_by_role('button', name='Cancel edit', exact=True).click()
                 page.locator(f'article[data-hunk="{fresh_id}"]').get_by_role('button', name='Reject', exact=True).click()
                 expect(page.locator(f'article[data-hunk="{fresh_id}"] .decision')).to_have_text('rejected')
@@ -516,7 +522,7 @@ def main():
                 page.locator('#file-list').get_by_role('button', name='references.bib', exact=True).click()
                 page.locator('#source-text .source-row').nth(2).dblclick()
                 expect(editor).to_be_visible()
-                region_text = editor.get_by_role('textbox').input_value()
+                region_text = editor.locator('source-editor').evaluate('element => element.value')
                 editor.get_by_role('textbox').fill(region_text.replace('Synthetic demonstration notes', 'Synthetic example notes'))
                 editor.get_by_role('button', name='Save as patch', exact=True).click()
                 expect(page.locator('article.hunk')).to_have_count(5)

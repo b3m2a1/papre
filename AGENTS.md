@@ -1,7 +1,7 @@
 # Paper Patch Review Editor: agent guide
 
 Read `README.md` before changing the app or preparing manuscript patches. This
-project (`papre`) is a local, human-reviewed LaTeX patch interface, served by Python 3.11+
+project (`papre`) is a local, human-reviewed LaTeX and code patch interface, served by Python 3.11+
 with Git and an optional local TeX installation. Manuscripts stay on the user's
 computer; the app does not call an LLM service.
 
@@ -15,7 +15,9 @@ computer; the app does not call an LLM service.
 - Reuse the custom components in `papre/static/components.js` and their shared
   styles in `style.css`. Extend a shared component rather than copying it into
   another part of the interface. Native controls belong in those components.
-- Keep the Python runtime dependency-free and the frontend buildless. A free CDN
+- Keep the Python runtime dependency-free and the frontend ready to run without
+  a build. CodeMirror is bundled locally; Node/npm are optional maintainer tools
+  in `frontend/`. Ship the pinned bundle and dependency licenses. A free CDN
   component is allowed if needed, but prefer the existing custom components and
   avoid adding a framework for routine changes.
 - Preserve explicit Accept, Reject, Edit, Skip, Archive, Apply, and Undo actions.
@@ -38,6 +40,8 @@ queue when that location and action are authorized by the user's request.
    `@@` hunks and context. Exact-match JSON with `edits` containing `path`,
    `search`, and `replace` is also supported; escape LaTeX backslashes in JSON.
 4. Modify only existing UTF-8/LF `.tex`, `.bib`, `.sty`, `.cls`, or `.bst` files.
+   In code mode, other existing UTF-8/LF text files are supported, including code,
+   configuration, documentation, and extensionless files. Do not execute them.
    File creation/deletion, renames, binary changes, mode changes, hidden paths,
    symlinks, and changes inside `review_queue` are unsupported patch operations.
 5. Save an authorized suggestion as a uniquely named `.patch`, `.diff`, or `.json`
@@ -49,12 +53,45 @@ queue when that location and action are authorized by the user's request.
 
 ## Workflow invariants
 
+- Default to automatic mode selection when attaching a repository or using
+  `--repo`: use LaTeX only if the root has a nonhidden regular `.tex` file,
+  otherwise Code. Do not recurse or count symlinks/directories. Keep explicit
+  LaTeX/Code overrides, remember the preference independently in each window,
+  and recheck automatic detection on attachment rather than during a review.
+  Do not probe TeX before automatic selection resolves to LaTeX.
+- Code mode (`--mode code` or the repository dialog) must not detect TeX tools,
+  construct preview workers, queue compilation, show PDF/SyncTeX controls, or
+  execute project code. Refuse preview API requests in code sessions. Share the
+  existing review components, display code as plain text, and use bounded line
+  context with More context rather than TeX section detection.
+- Give every browser document an independent server session. Reloads and
+  duplicated tabs fork their remembered selection. Scope all API, export, PDF,
+  and image URLs to that session; no shared browser cookie may select a repository.
+  Keep repository/mode identity and mutation tokens separate. Apply permission
+  belongs to the requesting window, including direct proposal Apply/Undo routes.
+  Selecting a repository must not replace another window's store or cancel a
+  different repository's worker. Share per-repository locks and durable history
+  across windows/modes; do not create competing queue databases for one repository.
+- Disable review actions while saving so rapid clicks cannot be silently dropped.
 - Import only enqueues a file. Opening a patch validates it against current source.
 - Skip retains the queued file and saved decisions for later.
 - A patch that cannot apply offers a warning with Archive; Archive moves it to
   `review_queue/superseded/`.
 - Saving an edited patch preserves its previous version in `superseded`. The
   user must be able to reject the edited update afterward.
+- Use the shared CodeMirror editors for editable source and reconciliation results.
+  Command/Control + / uses CodeMirror's language-aware comment command, supports
+  selections and undo, and never modifies the original/current column. Do not
+  invent comment syntax for JSON or unknown languages. Serve editor assets locally.
+- Offer optional Reconcile before Skip/Archive for inapplicable patches and when
+  viewing Superseded. Match unique exact context at new offsets; require explicit
+  target ranges for ambiguous/missing anchors. Use Git merge-file with a known
+  saved baseline for three-way merges. Let users keep current, use the patch, or
+  edit conflicts, and reject unresolved markers. Guard patch hashes, source digests,
+  repository/mode identity, and review revisions through save. Saving creates new
+  pending decisions and preserves the previous queue version; archive revival must
+  create a new queue entry while retaining the archive. Never write source/index
+  during preparation or reconciliation. Disable edits while saving.
 - Double-clicking unchanged update/context lines or full-file source opens the
   shared inline source-region editor. Keep its original column read-only. Bound
   paragraph/section edits at existing hunks, derive new pending hunks against the
