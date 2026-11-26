@@ -119,8 +119,8 @@ class CoreTests(unittest.TestCase):
             self.store.import_patch(malicious, "Escape")
         self.assertEqual(outside.read_text(), "secret\n")
 
-    def test_modes_new_files_and_binary_changes_are_rejected(self):
-        for prefix in ["new file mode 100644", "deleted file mode 100644", "old mode 100644", "GIT binary patch", "rename from main.tex"]:
+    def test_mode_changes_binary_changes_and_renames_are_rejected(self):
+        for prefix in ["old mode 100644", "GIT binary patch", "rename from main.tex"]:
             with self.subTest(prefix=prefix), self.assertRaises(ReviewError):
                 self.store.import_patch(prefix + "\n" + git_patch({"main.tex": (self.base, self.base.upper())}), "Unsupported")
 

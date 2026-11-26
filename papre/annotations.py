@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .core import ReviewStore
+
 GREEN = "0.08,0.48,0.20"
 STRUCTURAL = re.compile(r"\\(?:begin|end|documentclass|usepackage|RequirePackage|input|include|includeonly|"
                         r"(?:re)?newcommand|providecommand|Declare\w+|(?:re)?newenvironment|"
@@ -125,11 +127,14 @@ def paragraph_at(text: str, line: int) -> tuple[int, int, int]:
     return max(1, number), start + 1, end + 1
 
 
-def review_annotations(proposal: dict, selection: str) -> tuple[dict[str, str], list[dict]]:
+def review_annotations(proposal: dict, selection: str) -> tuple[dict[str, str | None], list[dict]]:
     """Render selected edits with conservative green groups around pending prose."""
     outputs, changes = {}, []
     for file in proposal["files"]:
-        base = file["before"].splitlines(keepends=True)
+        if file.get('kind') in {'media', 'binary'}:
+            outputs[file['path']] = ReviewStore.render({'files': [file]}, selection)[file['path']]
+            continue
+        base = (file["before"] or "").splitlines(keepends=True)
         rendered, cursor, line = [], 0, 1
         file_changes = []
         for hunk in file["hunks"]:
@@ -153,6 +158,14 @@ def review_annotations(proposal: dict, selection: str) -> tuple[dict[str, str], 
             cursor = hunk["end"]
         rendered.append("".join(base[cursor:]))
         outputs[file["path"]] = "".join(rendered)
+        operation = file.get("operation", "modify")
+        if operation != "modify":
+            hunk = file["hunks"][0]
+            included = hunk["decision"] == "accepted" or selection == "proposed" and hunk["decision"] == "pending"
+            if operation == "delete" and included or operation == "create" and not included:
+                outputs[file["path"]] = None
+                for change in file_changes:
+                    change.update(highlighted=False, deleted=True, note="This file is absent from the selected preview.")
         # Paragraph numbers refer to the unmarked selected source, not TeX groups.
         clean = []
         cursor = 0

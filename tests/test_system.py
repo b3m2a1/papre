@@ -14,6 +14,32 @@ from papre.system import available_tools, default_state_dir
 
 
 class SystemTests(unittest.TestCase):
+    def test_launch_defaults_to_apply_undo_with_explicit_read_only_override(self):
+        parent = ROOT / ".runtime/tests"
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as folder:
+            root = Path(folder)
+            for attached in (False, True):
+                for flags, enabled in (([], True), (["--allow-write"], True), (["--read-only"], False)):
+                    with self.subTest(attached=attached, flags=flags):
+                        repo = Mock(root=root, mode="code")
+                        store = Mock(repo=repo)
+                        server = Mock(server_port=8765, browse_root=None)
+                        argv = ["papre", "--mode", "code", "--state-dir", str(root / "state"), *flags]
+                        if attached:
+                            argv += ["--repo", str(root)]
+                        with patch.object(sys, "argv", argv), patch("papre.server.Repository", return_value=repo), \
+                             patch("papre.server.ReviewStore", return_value=store) as factory, \
+                             patch("papre.server.ReviewHTTPServer", return_value=server), \
+                             patch("papre.server.shutil.which", return_value="/tools/git"), contextlib.redirect_stdout(io.StringIO()):
+                            main()
+                        if attached:
+                            self.assertEqual(factory.call_args.args[2], enabled)
+                        else:
+                            factory.assert_not_called()
+                            self.assertEqual(server.default.allow_write, enabled)
+                        server.server_close.assert_called_once()
+
     def test_state_paths_do_not_depend_on_installation_directory(self):
         home = Path("/example/home")
         with patch("papre.system.Path.home", return_value=home), patch.dict(os.environ, {}, clear=True):

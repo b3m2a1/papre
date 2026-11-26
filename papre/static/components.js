@@ -210,6 +210,28 @@ function editableLine(element, path, line) {
     if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); edit(); }
   });
 }
+class AssetViewer extends HTMLElement {
+  set model({path, mime, url, kind = 'media', size, absent = false, label = path}) {
+    const wrapper = node('div', 'asset-view');
+    if (absent) wrapper.append(node('p', 'muted asset-absent', 'File absent'));
+    else if (kind === 'binary') {
+      wrapper.append(node('p', 'muted', `Binary file${size == null ? '' : ' · ' + size.toLocaleString() + ' bytes'}`));
+      const link = node('a', 'asset-open', 'Download file');
+      link.href = url; link.download = path.split('/').at(-1); wrapper.append(link);
+    } else {
+      const content = node(mime === 'application/pdf' ? 'iframe' : 'img', 'asset-content');
+      if (mime === 'application/pdf') content.title = label;
+      else { content.alt = label; content.loading = 'lazy'; }
+      content.src = url;
+      const link = node('a', 'asset-open', mime === 'application/pdf' ? 'Open PDF' : 'Open image');
+      link.href = url; link.target = '_blank'; link.rel = 'noopener';
+      wrapper.append(content, link);
+    }
+    this.replaceChildren(wrapper);
+  }
+}
+customElements.define('asset-viewer', AssetViewer);
+
 class SourceRegionEditor extends HTMLElement {
   set model(value) {
     this.data = value;
@@ -246,8 +268,17 @@ class SourceRegionEditor extends HTMLElement {
 customElements.define('source-region-editor', SourceRegionEditor);
 class ReviewDiff extends HTMLElement {
   set model(value) { this.data = value; this.render(); }
+  set originalHidden(hidden) {
+    this.data.hideOriginal = Boolean(hidden);
+    this.classList.toggle('original-hidden', this.data.hideOriginal);
+    this.originalToggle.label = this.data.hideOriginal ? 'Show Original' : 'Hide Original';
+    this.originalToggle.setAttribute('pressed', String(this.data.hideOriginal));
+    // Resize the existing CodeMirror view; rebuilding would discard selection/undo.
+    for (const editor of this.querySelectorAll('source-editor')) editor.view?.requestMeasure();
+  }
   set locations(value) { this.data.locations = value; this.updateLocations(); }
   updateLocations() {
+    if (['media', 'binary'].includes(this.data.file.kind)) return;
     for (const hunk of this.data.file.hunks) {
       const section = [...this.querySelectorAll('article[data-hunk]')].find(item => item.dataset.hunk === hunk.id);
       if (!section) continue;
@@ -267,12 +298,25 @@ class ReviewDiff extends HTMLElement {
     if (!this.data) return;
     const {file, context, active, busy, drafts, editing, expanded, contextEdit, mode} = this.data;
     const diffCell = (text, number, mark = '', kind = '') => cell(text, number, mark, kind, mode);
+    const operation = file.operation || 'modify';
     const wrapper = node('section', 'file-diff'), header = node('div', 'file-header');
-    header.append(node('strong', '', file.path), button('Open full file', () => {
+    const full = button('Open full file', () => {
       this.dispatchEvent(new CustomEvent('open-source', {bubbles: true, detail: file.path}));
-    })); wrapper.append(header);
-    const labels = node('div', 'diff-labels'); labels.append(node('span', '', 'Original'), node('span', '', 'Update')); wrapper.append(labels);
-    const base = splitLines(file.before);
+    });
+    full.disabled = operation === 'create';
+    header.append(node('strong', '', file.path));
+    if (operation !== 'modify') header.append(node('span', 'file-operation', operation === 'create' ? 'New file' : 'File deletion'));
+    const fileActions = node('div', 'file-actions');
+    this.originalToggle = button('Hide Original', () => {
+      this.originalHidden = !this.data.hideOriginal;
+      this.dispatchEvent(new CustomEvent('original-visibility', {bubbles: true,
+        detail: {path: file.path, hidden: this.data.hideOriginal}}));
+    });
+    fileActions.append(this.originalToggle, full); header.append(fileActions); wrapper.append(header);
+    if (operation !== 'modify') wrapper.append(node('p', 'file-operation-note', operation === 'create' ?
+      'Accept creates this file. Reject leaves it absent.' : 'Accept removes this entire file. Reject keeps it.'));
+    const labels = node('div', 'diff-labels'); labels.append(node('span', '', 'Original'), node('span', '', 'Update')); if (operation === 'modify') wrapper.append(labels);
+    const base = splitLines(file.before || '');
     let cursor = 0, offset = 0;
     const equal = (start, end, prefix, suffix) => {
       const count = end - start;
@@ -315,46 +359,89 @@ class ReviewDiff extends HTMLElement {
       const toolbar = node('div', 'hunk-toolbar'), meta = node('div', 'hunk-meta'), actions = node('div', 'hunk-actions');
       meta.append(node('span', '', `Change ${index + 1}`), node('span', 'decision', hunk.decision));
       if (hunk.new !== hunk.suggested) meta.append(node('span', '', 'edited'));
-      if (mode !== 'code') {
+      if (mode !== 'code' && !['media', 'binary'].includes(file.kind)) {
         meta.append(node('span', 'change-location'));
         const scroll = button('Scroll to Section', () => this.action('preview-section', hunk));
         scroll.classList.add('scroll-section'); actions.append(scroll);
       }
       for (const [name, decision] of [['Accept', 'accepted'], ['Reject', 'rejected'], ['Edit', null]]) {
         const control = button(name, () => this.action(decision ? 'decision' : 'edit', hunk, decision ? {decision} : {}), name.toLowerCase());
-        control.disabled = !active || busy;
+        control.disabled = !active || busy || (name === 'Edit' && (operation === 'delete' || ['media', 'binary'].includes(file.kind)));
+        if (operation !== 'modify' && decision) control.title = decision === 'accepted' ?
+          (operation === 'create' ? 'Create this file' : 'Remove this file') :
+          (operation === 'create' ? 'Do not create this file' : 'Keep this file');
         control.setAttribute('pressed', String(decision ? hunk.decision === decision : editing.has(hunk.id)));
         actions.append(control);
       }
       toolbar.append(meta, actions); section.append(toolbar);
       const oldLines = splitLines(hunk.old), newLines = splitLines(hunk.new);
-      if (editing.has(hunk.id)) {
-        const row = node('div', 'diff-editor-row'), left = node('div', 'editor-original'), right = node('div', 'editor-update');
-        oldLines.forEach((text, i) => left.append(diffCell(text, hunk.start + i + 1, '-', 'removed')));
-        if (!oldLines.length) left.append(diffCell(null, null));
-        const field = node('ui-field'); field.setAttribute('label', 'Edit update');
-        const input = node('source-editor', 'update-editor');
-        input.model = {text: drafts.get(hunk.id) ?? hunk.new, path: file.path, disabled: busy, label: `Update for change ${index + 1} in ${file.path}`};
-        input.addEventListener('input', () => {
-          if (input.value === hunk.new) drafts.delete(hunk.id); else drafts.set(hunk.id, input.value);
-          this.dispatchEvent(new CustomEvent('draft-change', {bubbles: true}));
-        }); field.append(input); right.append(field);
-        const buttons = node('div', 'editor-actions');
-        buttons.append(button('Cancel edit', () => this.action('cancel', hunk)), button('Save edit', () => this.action('save', hunk, {new: input.value}), 'primary'));
-        if (hunk.new !== hunk.suggested) buttons.prepend(button('Restore suggestion', () => this.action('save', hunk, {new: hunk.suggested})));
-        for (const control of buttons.children) control.disabled = busy;
-        right.append(buttons); row.append(left, right); section.append(row);
-      } else {
-        for (let i = 0; i < Math.max(oldLines.length, newLines.length); i++) {
-          const row = node('div', 'diff-row changed');
-          row.append(diffCell(oldLines[i] ?? null, i < oldLines.length ? hunk.start + i + 1 : null, i < oldLines.length ? '-' : '', i < oldLines.length ? 'removed' : 'empty'),
-            diffCell(newLines[i] ?? null, i < newLines.length ? hunk.start + offset + i + 1 : null, i < newLines.length ? '+' : '', i < newLines.length ? 'added' : 'empty'));
-          section.append(row);
+      let body = section;
+      const populate = () => {
+        if (['media', 'binary'].includes(file.kind)) {
+          const row = node('div', 'diff-row asset-row');
+          for (const side of ['before', 'after']) {
+            const panel = node('div', 'diff-cell asset-side ' + (side === 'before' ? 'removed' : 'added'));
+            const viewer = node('asset-viewer'); panel.append(viewer);
+            viewer.model = {path: file.path, mime: file.mime, kind: file.kind,
+              size: side === 'before' ? file.size_before : file.size_after, url: this.data.assetUrls[side],
+              label: `${side === 'before' ? 'Original' : 'Update'} ${file.path}`,
+              absent: side === 'before' ? operation === 'create' : operation === 'delete'};
+            row.append(panel);
+          }
+          body.append(row);
+        } else if (editing.has(hunk.id)) {
+          const row = node('div', 'diff-editor-row'), left = node('div', 'editor-original'), right = node('div', 'editor-update');
+          oldLines.forEach((text, i) => left.append(diffCell(text, hunk.start + i + 1, '-', 'removed')));
+          if (!oldLines.length) left.append(diffCell(null, null));
+          const field = node('ui-field'); field.setAttribute('label', 'Edit update');
+          const input = node('source-editor', 'update-editor');
+          input.model = {text: drafts.get(hunk.id) ?? hunk.new, path: file.path, disabled: busy, label: `Update for change ${index + 1} in ${file.path}`};
+          input.addEventListener('input', () => {
+            if (input.value === hunk.new) drafts.delete(hunk.id); else drafts.set(hunk.id, input.value);
+            this.dispatchEvent(new CustomEvent('draft-change', {bubbles: true}));
+          }); field.append(input); right.append(field);
+          const buttons = node('div', 'editor-actions');
+          buttons.append(button('Cancel edit', () => this.action('cancel', hunk)), button('Save edit', () => this.action('save', hunk, {new: input.value}), 'primary'));
+          if (hunk.new !== hunk.suggested) buttons.prepend(button('Restore suggestion', () => this.action('save', hunk, {new: hunk.suggested})));
+          for (const control of buttons.children) control.disabled = busy;
+          right.append(buttons); row.append(left, right); body.append(row);
+        } else {
+          if (!oldLines.length && !newLines.length && operation !== 'modify') {
+            const row = node('div', 'diff-row changed');
+            row.append(diffCell(operation === 'delete' ? '(empty file)' : null, null, operation === 'delete' ? '-' : '', operation === 'delete' ? 'removed' : 'empty'),
+              diffCell(operation === 'create' ? '(empty file)' : null, null, operation === 'create' ? '+' : '', operation === 'create' ? 'added' : 'empty'));
+            body.append(row);
+          }
+          for (let i = 0; i < Math.max(oldLines.length, newLines.length); i++) {
+            const row = node('div', 'diff-row changed');
+            row.append(diffCell(oldLines[i] ?? null, i < oldLines.length ? hunk.start + i + 1 : null, i < oldLines.length ? '-' : '', i < oldLines.length ? 'removed' : 'empty'),
+              diffCell(newLines[i] ?? null, i < newLines.length ? hunk.start + offset + i + 1 : null, i < newLines.length ? '+' : '', i < newLines.length ? 'added' : 'empty'));
+            body.append(row);
+          }
         }
-      }
+      };
+      if (operation !== 'modify') {
+        const details = node('details', 'changed-file'); details.dataset.path = file.path;
+        details.append(node('summary', '', 'Open To See Changed File'));
+        body = node('div', 'changed-file-content'); details.append(body); section.append(details);
+        let populated = false;
+        const open = () => {
+          if (details.open && !populated) {
+            populated = true; body.append(labels); populate();
+            for (const editor of body.querySelectorAll('source-editor')) editor.view?.requestMeasure();
+          }
+        };
+        details.open = Boolean(this.data.fileOpen); open();
+        details.addEventListener('toggle', () => {
+          this.data.fileOpen = details.open; open();
+          this.dispatchEvent(new CustomEvent('file-visibility', {bubbles: true,
+            detail: {path: file.path, open: details.open}}));
+        });
+      } else populate();
       wrapper.append(section); offset += newLines.length - oldLines.length; cursor = hunk.end;
     });
     equal(cursor, base.length, false, true); this.replaceChildren(wrapper); this.updateLocations();
+    this.originalHidden = this.data.hideOriginal;
   }
 }
 customElements.define('review-diff', ReviewDiff);
@@ -363,6 +450,9 @@ class SourceViewer extends HTMLElement {
   set model(value) {
     this.data = value;
     const {text, path, editable, contextEdit, busy, mode} = value;
+    if (['media', 'binary'].includes(value.kind)) {
+      const viewer = node('asset-viewer'); this.replaceChildren(viewer); viewer.model = value; return;
+    }
     const block = node('div', 'source-lines');
     const lines = splitLines(text);
     for (let index = 0; index < Math.max(1, lines.length); index++) {

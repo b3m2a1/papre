@@ -157,7 +157,7 @@ class SourceEditTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.save(region, "Cannot be saved.\n")
         current = self.store.get(self.proposal["id"])
-        self.assertEqual(current["files"], self.proposal["files"])
+        self.assertEqual(self.store.public(current)["files"], self.proposal["files"])
         self.assertGreater(current["revision"], self.proposal["revision"])
         self.assertEqual(self.queue.text(self.entry["path"]), self.raw)
 

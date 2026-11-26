@@ -50,9 +50,9 @@ class SubdirectoryPreviewTests(unittest.TestCase):
 
     def compile(self, proposal=None):
         job = self.manager.start(self.main, "pdflatex", "proposed" if proposal else "working",
-                                 proposal["id"] if proposal else None, proposal["revision"] if proposal else None, strict=True)
+                                 proposal["id"] if proposal else None, proposal["revision"] if proposal else None, strict=True, pages=True)
         deadline = time.monotonic() + 60
-        while self.manager.get(job["id"])["status"] == "running" and time.monotonic() < deadline:
+        while (self.manager.get(job["id"])["status"] == "running" or self.manager.get(job["id"]).get("details_status") in {"pending", "running"}) and time.monotonic() < deadline:
             time.sleep(.05)
         job = self.manager.get(job["id"])
         self.assertEqual(job["status"], "succeeded", job["log"])
@@ -68,9 +68,20 @@ class SubdirectoryPreviewTests(unittest.TestCase):
         self.assertNotIn("WrongRoot", job["log"])
         self.assertEqual((self.directory / "MentoringOnly.tex").read_text(), self.document)
         self.assertEqual((self.directory / "MentoringSection.tex").read_text(), self.section)
-        self.assertFalse(list(self.repo.rglob("*.pdf")))
-        self.assertFalse(list(self.repo.rglob("*.aux")))
+        self.assertFalse([p for p in self.repo.rglob("*.pdf") if not p.is_relative_to(self.manager.root)])
+        self.assertFalse([p for p in self.repo.rglob("*.aux") if not p.is_relative_to(self.manager.root)])
         self.assertEqual(run_git(self.repo, "status", "--porcelain").stdout, b"")
+
+    def test_incremental_prose_update_reuses_bibliography_and_auxiliary_files(self):
+        first = self.compile()
+        self.assertIn("applying rule 'bibtex", first["log"])
+        bibliography = (self.manager.root / first["id"] / "output/MentoringOnly.bbl").read_bytes()
+        (self.directory / "MentoringSection.tex").write_text(self.section.replace("Original", "Revised"))
+        latest = self.compile()
+        self.assertTrue(latest["incremental"])
+        self.assertNotIn("applying rule 'bibtex", latest["log"])
+        self.assertLess(latest["log"].count("applying rule 'pdflatex'"), first["log"].count("applying rule 'pdflatex'"))
+        self.assertEqual((self.manager.root / latest["id"] / "output/MentoringOnly.bbl").read_bytes(), bibliography)
 
     def test_nested_main_with_spaces_and_include_uses_its_parent_directory(self):
         self.directory.rename(self.repo / "Teaching notes")
@@ -82,9 +93,9 @@ class SubdirectoryPreviewTests(unittest.TestCase):
                 file.rename(nested / file.name)
         self.main = "Teaching notes/More notes/MentoringOnly.tex"
         (nested / "MentoringOnly.tex").write_text(self.document.replace("\\input{MentoringSection}", "\\include{MentoringSection}"))
-        job = self.manager.start(self.main, "pdflatex", "working", None, None, strict=True)
+        job = self.manager.start(self.main, "pdflatex", "working", None, None, strict=True, pages=True)
         deadline = time.monotonic() + 60
-        while self.manager.get(job["id"])["status"] == "running" and time.monotonic() < deadline:
+        while (self.manager.get(job["id"])["status"] == "running" or self.manager.get(job["id"]).get("details_status") in {"pending", "running"}) and time.monotonic() < deadline:
             time.sleep(.05)
         job = self.manager.get(job["id"])
         self.assertEqual(job["status"], "succeeded", job["log"])
@@ -98,12 +109,12 @@ class SubdirectoryPreviewTests(unittest.TestCase):
             if command[0] == job["latexmk_path"]:
                 compile_calls.append((command[-1], kwargs["cwd"]))
                 if len(compile_calls) == 1:
-                    source = self.manager.root / job["id"] / "source" / self.main
+                    source = Path(job["synctex_source"]) / self.main
                     source.write_text("\\PapreUndefinedColorTest\n" + source.read_text())
             return original(job, command, **kwargs)
         with patch.object(self.manager, "_run_process", side_effect=fail_first):
             job = self.compile(proposal)
-        directory = self.manager.root / job["id"] / "source/Teaching"
+        directory = Path(job["synctex_source"]) / "Teaching"
         self.assertEqual(compile_calls, [("./MentoringOnly.tex", directory)] * 2)
         self.assertFalse(job["marked"])
         self.assertTrue(any("coloring was disabled" in warning for warning in job["warnings"]))

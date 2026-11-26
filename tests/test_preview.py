@@ -75,7 +75,7 @@ if mode == 'compile':
         def run(job, command, **kwargs):
             folder = self.manager.root / job["id"]
             mode = "compile" if command[0] == "test-compiler" else "render"
-            output = folder / ("output" if mode == "compile" else "pages")
+            output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("-outdir="))) if mode == "compile" else folder / "pages"
             text = (folder / "source/main.tex").read_text()
             slow = "Slow compile" in text if mode == "compile" else "Slow render" in text
             # Exercise actual process groups, timeouts, and cancellation with a portable test driver.
@@ -106,7 +106,7 @@ if mode == 'compile':
 
     def start(self, text="Fast."):
         (self.store.repo.root / "main.tex").write_text(text + "\n")
-        return self.manager.start("main.tex", "pdflatex", "working", None, None)
+        return self.manager.start("main.tex", "pdflatex", "working", None, None, pages=True)
 
     def finished(self, job):
         self.wait_for(lambda: self.manager.get(job["id"])["status"] != "running")
@@ -115,17 +115,21 @@ if mode == 'compile':
     @unittest.skipIf(sys.platform == "win32", "POSIX child-process group check")
     def test_new_preview_stops_compiler_and_child_and_reuses_finished_result(self):
         old = self.start("Slow compile")
-        output = self.manager.root / old["id"] / "output"
+        output = self.manager.root / "workspaces" / old["workspace_key"] / "output"
         self.wait_for(lambda: (output / "heartbeat").exists())
         reused_running = self.manager.start("main.tex", "pdflatex", "working", None, None)
         self.assertEqual(reused_running["id"], old["id"])
-        latest = self.start()
-        self.assertEqual(self.finished(latest)["status"], "succeeded")
-        self.assertEqual(self.manager.get(old["id"])["status"], "cancelled")
-        self.assertIsNotNone(self.processes[0].poll())
-        heartbeat = (output / "heartbeat").read_bytes()
-        time.sleep(.1)
-        self.assertEqual((output / "heartbeat").read_bytes(), heartbeat)
+        # Keep the inode open: a cancelled workspace is deliberately discarded
+        # before the next build, but its stopped child must not keep writing.
+        with (output / "heartbeat").open("rb") as tracked:
+            latest = self.start()
+            self.assertEqual(self.finished(latest)["status"], "succeeded")
+            self.assertEqual(self.manager.get(old["id"])["status"], "cancelled")
+            self.assertIsNotNone(self.processes[0].poll())
+            heartbeat = tracked.read()
+            time.sleep(.1)
+            tracked.seek(0)
+            self.assertEqual(tracked.read(), heartbeat)
         count = len(self.processes)
         reused = self.manager.start("main.tex", "pdflatex", "working", None, None)
         self.assertEqual(reused["id"], latest["id"])
@@ -145,7 +149,9 @@ if mode == 'compile':
         self.wait_for(lambda: (pages / "heartbeat").exists())
         latest = self.start()
         self.assertEqual(self.finished(latest)["status"], "succeeded")
-        self.assertEqual(self.manager.get(old["id"])["status"], "cancelled")
+        self.assertEqual(self.manager.get(old["id"])["status"], "succeeded")
+        self.assertEqual(self.manager.get(old["id"])["details_status"], "cancelled")
+        self.assertTrue(self.manager.pdf(old["id"]).exists())
         self.assertIsNotNone(self.processes[1].poll())
         heartbeat = (pages / "heartbeat").read_bytes()
         time.sleep(.1)
@@ -185,7 +191,7 @@ if mode == 'compile':
 
     def test_cancel_and_close_stop_queued_or_running_jobs(self):
         job = self.start("Slow compile")
-        self.wait_for(lambda: (self.manager.root / job["id"] / "output/started").exists())
+        self.wait_for(lambda: (self.manager.root / "workspaces" / job["workspace_key"] / "output/started").exists())
         self.manager.cancel()
         self.wait_for(lambda: not self.manager.running)
         self.assertEqual(self.manager.get(job["id"])["status"], "cancelled")

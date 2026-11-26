@@ -70,17 +70,52 @@ def main():
                 assert editor.evaluate('element => element.value').startswith('# changed')
                 page.keyboard.press('Meta+z')
                 assert editor.evaluate('element => element.value') == 'changed line\nsecond line\n'
+                # Toggling the original resizes the live editor, retaining text,
+                # selection, and undo; no source or review decision is changed.
+                diff = page.locator('review-diff').first
+                split_width = editor.bounding_box()['width']
+                editor.evaluate('element => {element.focus(); element.setSelectionRange(0, element.value.length)}')
+                page.keyboard.press('Meta+/')
+                draft = editor.evaluate('element => element.value')
+                selection = editor.evaluate('element => element.view.state.selection.toJSON()')
+                editor.evaluate('element => {window.retainedEditor = element.view}')
+                diff.get_by_role('button', name='Hide Original', exact=True).click()
+                expect(diff).to_have_class('original-hidden')
+                expect(diff.get_by_role('button', name='Show Original', exact=True)).to_have_attribute('aria-pressed', 'true')
+                expect(change.locator('.editor-original')).not_to_be_visible()
+                expect(diff.locator('.diff-labels span').first).not_to_be_visible()
+                assert editor.bounding_box()['width'] > split_width * 1.8
+                assert editor.evaluate('element => element.view === window.retainedEditor')
+                assert editor.evaluate('element => element.value') == draft
+                assert editor.evaluate('element => element.view.state.selection.toJSON()') == selection
+                assert (repo / 'main.py').read_text() == source
+                assert run_git(repo, 'ls-files', '-s').stdout == index
+                page.screenshot(path=str(qa / 'update-only-editor.png'))
+                diff.get_by_role('button', name='Show Original', exact=True).press('Enter')
+                expect(change.locator('.editor-original')).to_be_visible()
+                assert editor.evaluate('element => element.view === window.retainedEditor')
+                editor.evaluate('element => element.focus()')
+                page.keyboard.press('Meta+z')
+                assert editor.evaluate('element => element.value') == 'changed line\nsecond line\n'
+                diff.get_by_role('button', name='Hide Original', exact=True).click()
                 page.screenshot(path=str(qa / 'codemirror-update-editor.png'))
                 change.get_by_role('button', name='Save edit', exact=True).click()
                 expect(change.locator('source-editor')).to_have_count(0)
+                expect(diff.get_by_role('button', name='Show Original', exact=True)).to_be_visible()
+                expect(change.locator('.diff-row > .diff-cell').first).not_to_be_visible()
+                page.locator('#context-size').select_option('all')
+                expect(diff).to_have_class('original-hidden')
+                expect(diff.locator('.diff-row').first.locator('.diff-cell').first).not_to_be_visible()
+                diff.get_by_role('button', name='Show Original', exact=True).click()
+                expect(diff.locator('.diff-labels span').first).to_be_visible()
+                expect(diff.locator('.diff-row').first.locator('.diff-cell').first).to_be_visible()
+
 
                 # The saved baseline supports a true three-way conflict.
                 current = source.replace('two\n', 'Current local edit\n')
                 (repo / 'main.py').write_text(current)
                 if not page.locator('#warning-dialog dialog').is_visible():
                     page.get_by_role('button', name='Refresh', exact=True).click()
-                if not page.locator('#warning-dialog dialog').is_visible():
-                    page.locator('#queue-list').get_by_role('button').first.click()
                 expect(page.locator('#warning-dialog dialog')).to_be_visible()
                 page.locator('#warning-reconcile').get_by_role('button').click()
                 expect(page.locator('#reconcile-dialog dialog')).to_be_visible()

@@ -8,7 +8,7 @@ import re
 import tempfile
 import uuid
 
-from .core import ReviewError, ReviewStore, digest, timestamp
+from .core import ReviewError, ReviewStore, digest, timestamp, run_git, media_type
 from .reconcile import CONFLICT, prepare as prepare_reconciliation
 
 PATCH_SUFFIXES = {".patch", ".diff", ".json"}
@@ -212,9 +212,9 @@ class PatchQueue:
                     if proposal["status"] == "reviewing":
                         self.store.verify_base(proposal)
                 else:
-                    text = row["payload"].strip()
-                    if text.startswith("```") and text.endswith("```"):
-                        text = "\n".join(text.splitlines()[1:-1])
+                    text = row["payload"].lstrip()
+                    if text.strip().startswith("```") and text.strip().endswith("```"):
+                        text = "\n".join(text.strip().splitlines()[1:-1])
                     if text.startswith("{"):
                         try:
                             data = json.loads(text)
@@ -239,7 +239,7 @@ class PatchQueue:
         return {k: row[k] for k in ("id", "path", "status", "title", "error", "proposal")}
 
     def _public(self, proposal: dict | None):
-        return proposal | {"counts": self.store.counts(proposal)} if proposal else None
+        return self.store.public(proposal) if proposal else None
 
     def _current(self, row: dict):
         if digest(self._read(self._path(row["path"]))) != row["hash"]:
@@ -357,6 +357,66 @@ class PatchQueue:
             self._write_receipt(row, proposal)
             return {"entry": self._summary(row), "proposal": self._public(proposal), "warning": None}
 
+    def inspect(self, entry_id: str) -> dict:
+        with self.store.lock:
+            row = self.get(entry_id)
+            self._current(row)
+            text = self._read(self._path(row['path']))
+            stripped = text.strip()
+            if stripped.startswith('```') and stripped.endswith('```'):
+                stripped = '\n'.join(stripped.splitlines()[1:-1]) + '\n'
+            names = []
+            if stripped.startswith('{'):
+                try:
+                    data = json.loads(stripped)
+                    edits = data.get('edits', []) if isinstance(data, dict) else []
+                    if not isinstance(edits, list):
+                        edits = []
+                    names = [edit['path'] for edit in edits if isinstance(edit, dict) and isinstance(edit.get('path'), str)]
+                except (ValueError, AttributeError):
+                    pass
+            else:
+                with tempfile.TemporaryDirectory(prefix='inspect-', dir=self.store.state) as folder:
+                    parsed = run_git(Path(folder), 'apply', '--numstat', '-z', '--recount', '-', patch=stripped + ('\n\n' if 'GIT binary patch' in stripped else '\n'))
+                    if not parsed.returncode:
+                        names = [fields[2] for entry in parsed.stdout.decode('utf-8', errors='replace').split('\0')
+                                 if len(fields := entry.split('\t', 2)) == 3]
+            try:
+                _, specs = self.store.validated_patch(text) if not stripped.startswith('{') else ('', {})
+            except ReviewError:
+                specs = {}
+            if specs:
+                names = list(specs)
+            files = []
+            for name in list(dict.fromkeys(names))[:100]:
+                spec = specs.get(name, {})
+                detail = {'kind': 'media' if media_type(name) else 'binary' if spec.get('binary') else 'text',
+                          'operation': spec.get('operation', 'modify'),
+                          'changed_file': spec.get('operation') in {'create', 'delete'}}
+                try:
+                    info = self.store.repo.inspect(name)
+                    files.append({key: info[key] for key in ('path', 'kind', 'editable')} | {'exists': True} | detail)
+                except (ReviewError, OSError) as exc:
+                    files.append({'path': name, 'exists': False, 'error': str(exc)} | detail)
+            return {'entry': self._summary(row), 'hash': row['hash'], 'text': text, 'files': files}
+
+    def changed_file(self, entry_id, name, expected_hash=None):
+        """Reconstruct one complete added/deleted file without applying other hunks."""
+        with self.store.lock:
+            row = self.get(entry_id)
+            self._current(row)
+            if expected_hash is not None and expected_hash != row['hash']:
+                raise ReviewError('The patch changed. Open the inspector again.', 409)
+            patch, specs = self.store.validated_patch(row['payload'])
+            self.store.repo.path(name)
+            spec = specs.get(name, {})
+            if spec.get('operation') not in {'create', 'delete'}:
+                raise ReviewError('Choose a created or deleted file from this patch.', 404)
+            info = self.store.patch_file(patch, name, reverse=spec['operation'] == 'delete')
+            if info['content'] is None:
+                raise ReviewError('The changed file could not be reconstructed.')
+            return info
+
     def text(self, relative: str) -> str:
         return self._read(self._path(relative))
 
@@ -385,11 +445,33 @@ class PatchQueue:
             reference, text, proposal, row = self._reconcile_source(entry, path)
             files = prepare_reconciliation(self.store, text, proposal, placements)
             return {"reference": reference, "title": row["title"] if row else Path(path).stem,
-                    "files": files, "placements": placements or {}}
+                    "files": [file if file.get('kind') == 'text' else
+                              {key: value for key, value in file.items() if key not in {'incoming', 'current', 'result'}} | {'current': '', 'result': ''}
+                              for file in files], "placements": placements or {}}
 
-    def save_reconciliation(self, reference, bases, results, placements=None):
+    def reconciliation_asset(self, reference, name, side, base_digest):
+        if not isinstance(reference, dict) or side not in {'current', 'incoming'}:
+            raise ReviewError('Choose a reconciliation file and side.', 404)
+        with self.store.lock:
+            fresh, text, proposal, _ = self._reconcile_source(reference.get('entry'), reference.get('path'))
+            if fresh != reference:
+                raise ReviewError('The patch changed. Reopen reconciliation.', 409)
+            file = next((file for file in prepare_reconciliation(self.store, text, proposal) if file['path'] == name), None)
+            if file is None or file.get('kind') not in {'media', 'binary'}:
+                raise ReviewError('Choose a binary file from this reconciliation.', 404)
+            if (file['base_digest'] or '') != base_digest:
+                raise ReviewError('Source changed. Reopen reconciliation.', 409)
+            content = (file['current'] if file['current_exists'] else None) if side == 'current' else file.get('incoming')
+            if side == 'incoming' and not file.get('incoming_available') or content is None:
+                raise ReviewError('This file side is not available.', 404)
+            return {'path': name, 'kind': file['kind'], 'mime': file['mime'], 'content': content}
+
+    def save_reconciliation(self, reference, bases, results, placements=None, resolutions=None):
         if not isinstance(reference, dict) or not isinstance(bases, dict) or not isinstance(results, dict):
             raise ReviewError("Invalid reconciliation result.")
+        resolutions = {} if resolutions is None else resolutions
+        if not isinstance(resolutions, dict) or not set(resolutions) <= set(bases):
+            raise ReviewError('Invalid per-file reconciliation choices.')
         with self.store.lock:
             fresh, text, previous, row = self._reconcile_source(reference.get("entry"), reference.get("path"))
             if reference != fresh:
@@ -397,17 +479,40 @@ class PatchQueue:
             files = prepare_reconciliation(self.store, text, previous, placements)
             if set(bases) != {file["path"] for file in files} or set(results) != set(bases):
                 raise ReviewError("Resolve only the files in this patch.")
+            targets, snapshots, modes, kinds = {}, {}, {}, {}
             for file in files:
-                if bases[file["path"]] != file["base_digest"]:
+                name = file['path']
+                if bases[name] != file['base_digest']:
                     raise ReviewError("Source changed during reconciliation. Reopen it.", 409)
-                if any(not hunk["confirmed"] for hunk in file["hunks"]):
-                    raise ReviewError("Confirm the target lines for every ambiguous or missing match.", 409)
-                result = results[file["path"]]
-                if not isinstance(result, str) or CONFLICT.search(result) or re.search(r"(?m)^(?:\|{7} Patch base|>{7} Patch update)", result):
-                    raise ReviewError("Resolve every merge conflict before saving.")
-            title = row["title"] if row else Path(fresh["path"]).stem
-            proposal = self.store.create(results, title, "Reconciled against current source; all changes require review.",
-                                         bases={file["path"]: file["current"] for file in files})
+                resolution = resolutions.get(name, file.get('resolution', 'edited'))
+                if resolution == 'current':
+                    continue
+                if file.get('blocked') or resolution is None:
+                    raise ReviewError('Choose how to handle ' + name + ' before saving.', 409)
+                if file.get('kind') in {'media', 'binary'}:
+                    if resolution != 'incoming' or not file.get('incoming_available'):
+                        raise ReviewError('The incoming file is unavailable: ' + name)
+                    result = file['incoming']
+                else:
+                    if resolution != 'edited':
+                        raise ReviewError('Choose the current file or the resolved update: ' + name)
+                    if any(not hunk['confirmed'] for hunk in file['hunks']):
+                        raise ReviewError("Confirm the target lines for every ambiguous or missing match.", 409)
+                    result = results[name]
+                    if result is not None or file['operation'] == 'modify':
+                        if not isinstance(result, str) or CONFLICT.search(result) or re.search(r"(?m)^(?:\|{7} Patch base|>{7} Patch update)", result):
+                            raise ReviewError("Resolve every merge conflict before saving.")
+                current = file['current'] if file['current_exists'] else None
+                if result == current:
+                    continue
+                targets[name], snapshots[name], modes[name] = result, current, file['file_mode']
+                if file.get('kind') == 'binary':
+                    kinds[name] = 'binary'
+            if not targets:
+                raise ReviewError('No changes remain relative to current source.')
+            title = row['title'] if row else Path(fresh['path']).stem
+            proposal = self.store.create(targets, title, "Reconciled against current source; all changes require review.",
+                                         bases=snapshots, modes=modes, kinds=kinds)
             if row and not row["path"].startswith("superseded/"):
                 row["proposal"] = proposal["id"]
                 self._sync(row, proposal)

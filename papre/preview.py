@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 import hashlib
 import math
 import os
@@ -17,7 +18,7 @@ import tempfile
 import time
 import uuid
 
-from .core import ReviewError, ReviewStore, digest, timestamp
+from .core import ReviewError, ReviewStore, digest, timestamp, content_bytes
 from .system import ENGINES, available_tools
 from .annotations import review_annotations, sync_records
 
@@ -67,14 +68,26 @@ def stop_process_tree(process):
 class PreviewManager:
     def __init__(self, store: ReviewStore, timeout: int = 120):
         self.store, self.timeout = store, timeout
-        self.root = store.state / "builds"
-        self.root.mkdir(exist_ok=True)
+        self.root = store.repo.root / "review_queue" / "build"
+        for path in (self.root.parent, self.root):
+            if path.is_symlink() or path.exists() and not path.is_dir():
+                raise ReviewError("Preview build paths must be ordinary directories.")
+            path.mkdir(exist_ok=True)
+        ignore = self.root / ".gitignore"
+        if ignore.is_symlink():
+            raise ReviewError("Preview build ignore file cannot be a symlink.")
+        try:
+            with ignore.open("x") as stream:
+                stream.write("*\n")
+        except FileExistsError:
+            pass
         self.lock = threading.RLock()
         self.jobs = {}
         self.running = False
         self.condition = threading.Condition(self.lock)
         self.pending = self.active = self.latest = None
         self.cancelled = {}
+        self.pending_details = set()
         self.closed = False
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
@@ -83,7 +96,9 @@ class PreviewManager:
     def available() -> dict:
         return available_tools()
 
-    def start(self, main: str, engine: str, selection: str, proposal_id: str | None, revision: int | None, strict: bool = False) -> dict:
+    def start(self, main: str, engine: str, selection: str, proposal_id: str | None, revision: int | None, strict: bool = False, pages: bool = False) -> dict:
+        if not isinstance(pages, bool):
+            raise ReviewError("Rendered pages must be true or false.")
         if not isinstance(strict, bool):
             raise ReviewError("Stop on first error must be true or false.")
         if engine not in ENGINES:
@@ -91,7 +106,7 @@ class PreviewManager:
         if selection not in {"working", "proposed", "accepted"}:
             raise ReviewError("Invalid preview selection.")
         self.store.repo.path(main)
-        if not main.endswith(".tex") or main not in self.store.repo.files():
+        if not main.endswith(".tex"):
             raise ReviewError("Choose a .tex main document from this repository.")
         tools = self.available()
         if not tools["latexmk"] or engine not in tools["engines"]:
@@ -107,14 +122,25 @@ class PreviewManager:
                 self.store.verify_base(proposal)
             else:
                 proposal_id = revision = None
+            selected = self.store.render(proposal, selection) if selection != "working" else {}
+            if main in selected and selected[main] is None:
+                raise ReviewError("The selected main document is absent from this preview. Choose another main document.")
+            if main not in self.store.repo.files() and main not in selected:
+                raise ReviewError("Choose a .tex main document from this repository or its review patch.")
             stamp = self._source_stamp()
+            context = self._context(main, engine, strict, tools)
             identity = (main, engine, selection, proposal_id, revision, strict, stamp,
-                        tools["engine_paths"][engine], tools["latexmk"])
+                        tools["engine_paths"][engine], tools["latexmk"], digest(json.dumps(context, sort_keys=True)))
             previous = self.jobs.get(self.latest)
-            if previous and previous["identity"] == identity and previous["status"] in {"running", "succeeded", "with_errors"}:
+            if previous and previous["identity"] == identity and previous["status"] in {"running", "succeeded"} and (previous["status"] == "running" or
+                    all(self._file_stamp(path) == value for path, value in previous.get("dependencies", {}).items())):
+                if pages:
+                    previous["want_pages"] = True
+                    if previous["status"] != "running":
+                        return self.details(previous["id"], pages=True)
                 return dict(previous)
             job_id = uuid.uuid4().hex
-            folder = self.root / job_id
+            folder = self._checked(self.root / job_id)
             snapshot = folder / "source"
             snapshot.mkdir(parents=True)
             warnings = []
@@ -128,6 +154,7 @@ class PreviewManager:
                         self.store.verify_base(proposal)
                         clean_outputs = self.store.render(proposal, selection)
                         outputs, changes = review_annotations(proposal, selection)
+                    binary_paths = {f["path"] for f in proposal["files"] if f.get("kind") == "binary"} if selection != "working" else set()
                     total = 0
                     for name in self.store.repo.files(source_only=False):
                         path = self.store.repo.path(name, source_only=False)
@@ -137,16 +164,28 @@ class PreviewManager:
                             raise ReviewError("Preview snapshot exceeds the 64 MB file / 256 MB project limit.")
                         target = snapshot / name
                         target.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(path, target)
+                        shutil.copy2(path, target)
+                    total += sum((len(content_bytes(name, text, name in binary_paths)) if text is not None else 0)
+                                 - ((snapshot / name).stat().st_size if (snapshot / name).exists() else 0)
+                                 for name, text in outputs.items())
+                    if total > 256 * 1024 * 1024:
+                        raise ReviewError("Preview snapshot exceeds the 256 MB project limit after file operations.")
                     for name, text in outputs.items():
-                        (snapshot / name).write_bytes(text.encode("utf-8"))
+                        target = snapshot / name
+                        if text is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(content_bytes(name, text, name in binary_paths))
                     marked = any(change["highlighted"] for change in changes)
                     if marked:
                         clean_outputs.setdefault(main, (snapshot / main).read_text(encoding="utf-8"))
                         for name, text in clean_outputs.items():
+                            if text is None:
+                                continue
                             backup = folder / "unmarked" / name
                             backup.parent.mkdir(parents=True, exist_ok=True)
-                            backup.write_text(text, encoding="utf-8")
+                            backup.write_bytes(content_bytes(name, text, name in binary_paths))
                         # A separate line keeps a first-line comment from hiding the loader.
                         source = snapshot / main
                         source.write_text("\\RequirePackage{color}\n" + source.read_text(encoding="utf-8"), encoding="utf-8")
@@ -165,7 +204,13 @@ class PreviewManager:
                    "created": timestamp(), "warnings": warnings, "log": "Preparing LaTeX preview…"}
             job.update(changes=changes, marked=marked, line_offsets={main: 1} if marked else {},
                        synctex_path=tools.get("synctex"))
-            job.update(identity=identity, phase="queued")
+            context = self._context(main, engine, strict, tools)
+            inputs = self._input_hashes(snapshot)
+            workspace_key = digest(json.dumps(context, sort_keys=True))
+            content_key = digest(json.dumps([workspace_key, inputs], sort_keys=True))
+            job.update(identity=identity, phase="queued", workspace_key=workspace_key, content_key=content_key,
+                       input_hashes=inputs, want_pages=pages, details_status="pending", pages=[], cache_hit=False,
+                       renderer=tools.get("renderer"), render_attempted=False)
             self._cancel_locked("Superseded by a newer preview.")
             self.jobs[job_id] = job
             self.cancelled[job_id] = threading.Event()
@@ -184,14 +229,16 @@ class PreviewManager:
         return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
 
     def _cancel_locked(self, reason):
-        for job_id in {self.pending, self.active} - {None}:
+        for job_id in ({self.pending, self.active} | self.pending_details) - {None}:
             job = self.jobs[job_id]
-            if job["status"] != "running":
-                continue
             self.cancelled[job_id].set()
-            job.update(status="cancelled", phase="cancelled", error=reason, pdf=None, pages=[])
+            if job["status"] == "running":
+                job.update(status="cancelled", phase="cancelled", error=reason, pdf=None, pages=[])
+            else:
+                job.update(details_status="cancelled", phase="ready")
             self._persist(job)
         self.pending = None
+        self.pending_details.clear()
 
     def cancel(self):
         with self.condition:
@@ -209,16 +256,21 @@ class PreviewManager:
     def _work(self):
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: self.pending is not None or self.closed)
+                self.condition.wait_for(lambda: self.pending is not None or self.pending_details or self.closed)
                 if self.closed:
                     return
-                job_id = self.pending
-                self.pending = None
+                compile_job = self.pending is not None
+                job_id = self.pending if compile_job else self.pending_details.pop()
+                if compile_job:
+                    self.pending = None
                 self.active = job_id
-            self._compile(job_id)
+            if compile_job:
+                self._compile(job_id)
+            else:
+                self._enrich(job_id)
             with self.condition:
                 self.active = None
-                self.running = self.pending is not None
+                self.running = self.pending is not None or bool(self.pending_details)
                 self.condition.notify_all()
 
     def _check_cancelled(self, job):
@@ -246,75 +298,368 @@ class PreviewManager:
             process.communicate()
             raise
 
-    def _persist(self, job: dict):
-        target = self.root / job["id"] / "job.json"
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(target)
+    def _persist(self, job):
+        self._write_json(self.root / job["id"] / "job.json", job)
+
+    def _checked(self, path):
+        """Every cache artifact stays under the ordinary, nonsymlink build directory."""
+        if self.root.parent.is_symlink() or self.root.is_symlink():
+            raise ReviewError("Preview build directory was replaced by a symlink.")
+        path = Path(path)
+        try:
+            relative = path.relative_to(self.root)
+        except ValueError as exc:
+            raise ReviewError("Preview artifact escapes the build directory.") from exc
+        current = self.root
+        for part in relative.parts:
+            if part in {".", ".."}:
+                raise ReviewError("Invalid preview artifact path.")
+            current = current / part
+            if current.is_symlink():
+                raise ReviewError("Preview artifacts cannot be symlinks.")
+        return path
+
+    def _write_json(self, path, data):
+        path = self._checked(path)
+        temporary = self._checked(path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp"))
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+            self._checked(path)
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _read_json(self, path):
+        path = self._checked(path)
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+            return result if isinstance(result, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _file_stamp(path):
+        try:
+            stat = Path(path).stat()
+            return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino]
+        except OSError:
+            return None
+
+    def _context(self, main, engine, strict, tools):
+        executables = {"engine": tools["engine_paths"][engine], "latexmk": tools["latexmk"]}
+        executables.update({name: shutil.which(name) for name in ("bibtex", "biber", "makeindex")})
+        environment = {key: value for key, value in os.environ.items() if key.startswith(("TEX", "BIB", "BST")) or
+                       key in {"PATH", "LANG", "LC_ALL", "TZ", "SOURCE_DATE_EPOCH", "FORCE_SOURCE_DATE"}}
+        return {"schema": 1, "main": main, "engine": engine, "strict": strict,
+                "day": time.strftime("%Y-%m-%d"), "environment": environment,
+                "tools": {key: [value, self._file_stamp(value) if value else None] for key, value in executables.items()}}
+
+    def _input_hashes(self, folder):
+        result = {}
+        for path in sorted(folder.rglob("*")):
+            self._checked(path)
+            if path.is_file():
+                result[path.relative_to(folder).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return result
+
+    def _copy_tree(self, source, target):
+        self._checked(source)
+        self._checked(target).mkdir(parents=True, exist_ok=True)
+        for path in source.rglob("*"):
+            self._checked(path)
+            destination = self._checked(target / path.relative_to(source))
+            if path.is_dir():
+                destination.mkdir(parents=True, exist_ok=True)
+            elif path.is_file():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+
+    @contextmanager
+    def _build_lock(self, job):
+        path = self._checked(self.root / ".compile.lock")
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600), "r+b") as stream:
+            if sys.platform == "win32":
+                import msvcrt
+                if path.stat().st_size == 0:
+                    stream.write(b"0"); stream.flush()
+            else:
+                import fcntl
+            deadline = time.monotonic() + self.timeout
+            while True:
+                self._check_cancelled(job)
+                try:
+                    if sys.platform == "win32":
+                        stream.seek(0); msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except (BlockingIOError, OSError):
+                    if time.monotonic() >= deadline:
+                        raise ReviewError("Another papre process is using this repository's build cache.")
+                    time.sleep(.05)
+            try:
+                yield
+            finally:
+                if sys.platform == "win32":
+                    stream.seek(0); msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(stream, fcntl.LOCK_UN)
+
+    @staticmethod
+    def _valid_id(value):
+        return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
+
+    def _workspace(self, job):
+        root = self._checked(self.root / "workspaces" / job["workspace_key"])
+        root.mkdir(parents=True, exist_ok=True)
+        state = self._read_json(root / "state.json")
+        if state.get("dirty"):
+            for name in ("source", "output"):
+                target = self._checked(root / name)
+                if target.exists():
+                    shutil.rmtree(target)
+            last = state.get("last_success")
+            if self._valid_id(last):
+                old = self._read_json(self.root / last / "job.json")
+                if old.get("status") == "succeeded" and old.get("workspace_key") == job["workspace_key"]:
+                    for name in ("source", "output"):
+                        self._copy_tree(self.root / last / name, root / name)
+                    state["inputs"] = old.get("effective_inputs", {})
+                else:
+                    state = {}
+            else:
+                state = {}
+        for name in ("source", "output"):
+            self._checked(root / name).mkdir(exist_ok=True)
+        state["dirty"] = True
+        self._write_json(root / "state.json", state)
+        job["incremental"] = bool(state.get("last_success"))
+        return root, state
+
+    def _sync_inputs(self, job, root, previous):
+        source = self.root / job["id"] / "source"
+        inputs = self._input_hashes(source)
+        target = root / "source"
+        for name in set(previous) - set(inputs):
+            self._checked(target / name).unlink(missing_ok=True)
+        for name, checksum in inputs.items():
+            destination = self._checked(target / name)
+            if previous.get(name) != checksum or not destination.is_file() or hashlib.sha256(destination.read_bytes()).hexdigest() != checksum:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source / name, destination)
+                # Changed bytes must look changed to timestamp-based build rules,
+                # even when the manuscript was restored with preserved mtimes.
+                os.utime(destination, None)
+        job["effective_inputs"] = inputs
+        return inputs
+
+    def _dependencies(self, output, directory):
+        paths = set()
+        for path in output.rglob("*.fls"):
+            self._checked(path)
+            for line in path.read_text(errors="replace").splitlines():
+                if line.startswith("INPUT "):
+                    paths.add(line[6:])
+        for path in output.rglob("*.fdb_latexmk"):
+            self._checked(path)
+            for line in path.read_text(errors="replace").splitlines():
+                match = re.match(r'^  "([^"]+)" ', line)
+                if match:
+                    paths.add(match[1])
+        dependencies = {}
+        for name in paths:
+            path = Path(name)
+            path = path if path.is_absolute() else directory / path
+            path = Path(os.path.abspath(path))
+            if path.is_relative_to(self.root):
+                continue
+            stamp = self._file_stamp(path)
+            if stamp is not None:
+                dependencies[str(path)] = stamp
+        return dependencies
+
+    def _cached(self, job, index):
+        identifier = index.get(job["content_key"])
+        if not self._valid_id(identifier):
+            return None
+        cached = self._read_json(self.root / identifier / "job.json")
+        if cached.get("status") != "succeeded" or cached.get("content_key") != job["content_key"] or not cached.get("dependencies"):
+            return None
+        if any(self._file_stamp(path) != stamp for path, stamp in cached["dependencies"].items()):
+            return None
+        pdf = self._checked(self.root / identifier / "output" / (Path(job["main"]).stem + ".pdf"))
+        return cached if complete_pdf(pdf) else None
 
     def _compile(self, job_id: str):
         job = self.jobs[job_id]
-        folder = self.root / job_id
-        output = folder / "output"
-        directory = folder / "source" / job["directory"]
-        env = dict(os.environ)
-        env.update(openin_any="p", openout_any="p", TEXMFOUTPUT=str(output))
-        command = [job["latexmk_path"], "-norc", ENGINES[job["engine"]], "-no-shell-escape",
-                   "-interaction=nonstopmode", "-halt-on-error" if job["strict"] else "-f", "-file-line-error",
-                   "-synctex=1", "-outdir=" + str(output), "./" + Path(job["main"]).name]
+        folder = self._checked(self.root / job_id)
         started = time.monotonic()
         try:
-            self._check_cancelled(job)
-            output.mkdir()
-            with self.lock:
+            with self._build_lock(job):
                 self._check_cancelled(job)
-                job["phase"] = "compiling"
-            with (folder / "compile.log").open("wb") as log:
-                code, _ = self._run_process(job, command, timeout=self.timeout, cwd=directory, env=env,
-                                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-            pdf = output / (Path(job["main"]).stem + ".pdf")
-            content = (folder / "compile.log").read_text(encoding="utf-8", errors="replace")
-            diagnostics = compile_diagnostics(content)
-            has_pdf = complete_pdf(pdf)
-            if job["marked"] and (code or diagnostics["error"] or not has_pdf):
-                self._check_cancelled(job)
-                # Coloring must never stop an otherwise usable manuscript preview.
-                for source in (folder / "unmarked").rglob("*"):
-                    if source.is_file():
-                        shutil.copyfile(source, folder / "source" / source.relative_to(folder / "unmarked"))
-                shutil.rmtree(output)
-                output.mkdir()
-                with (folder / "compile.log").open("wb") as log:
-                    remaining = self.timeout - (time.monotonic() - started)
-                    if remaining <= 0:
-                        raise ReviewError(f"Preview process exceeded {self.timeout} seconds.")
-                    code, _ = self._run_process(job, command, timeout=remaining, cwd=directory, env=env,
-                                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-                content = (folder / "compile.log").read_text(encoding="utf-8", errors="replace")
-                diagnostics, has_pdf = compile_diagnostics(content), complete_pdf(pdf)
-                job.update(marked=False, line_offsets={})
-                for change in job["changes"]:
-                    if change["highlighted"]:
-                        change.update(highlighted=False, note="Coloring disabled after a LaTeX error; displaying the unmarked preview.")
-                job["warnings"].append("Pending edit coloring was disabled after a LaTeX error. The unmarked source was compiled instead.")
-            status = ("succeeded" if code == 0 and not diagnostics["error"] else "with_errors") if has_pdf else "failed"
-            if status == "with_errors":
-                job["warnings"].append("LaTeX reported errors. This PDF may contain incomplete content or incorrect formatting. Read the compilation log.")
-            pages = self._render_pages(job, pdf) if has_pdf else []
+                index = self._read_json(self.root / "cache.json")
+                cached = self._cached(job, index)
+                if cached:
+                    self._copy_tree(self.root / cached["id"] / "output", folder / "output")
+                    # A coloring fallback may have compiled different, unmarked inputs.
+                    self._copy_tree(self.root / cached["id"] / "source", folder / "source")
+                    for key in ("marked", "line_offsets", "synctex_source", "effective_inputs", "dependencies"):
+                        job[key] = cached[key]
+                    locations = {(c["path"], c["line"], c.get("deleted")): c for c in cached.get("changes", [])}
+                    for change in job["changes"]:
+                        old = locations.get((change["path"], change["line"], change.get("deleted")), {})
+                        for key in ("page", "x", "y"):
+                            if key in old:
+                                change[key] = old[key]
+                        if not job["marked"] and change["highlighted"]:
+                            change.update(highlighted=False, note="Cached unmarked preview; coloring was disabled after a LaTeX error.")
+                    job.update(cache_hit=True, incremental=False, pages_source=cached.get("pages_source", cached["id"]))
+                    content = "Reused a successful preview with identical inputs and settings.\n" + cached.get("log", "")
+                    (folder / "compile.log").write_text(content, encoding="utf-8")
+                    code, diagnostics, has_pdf = 0, compile_diagnostics(""), True
+                else:
+                    workspace, state = self._workspace(job)
+                    inputs = self._sync_inputs(job, workspace, state.get("inputs", {}))
+                    directory = self._checked(workspace / "source" / job["directory"])
+                    output = self._checked(workspace / "output")
+                    job["synctex_source"] = str(workspace / "source")
+                    env = dict(os.environ)
+                    env.update(openin_any="p", openout_any="p", TEXMFOUTPUT=str(output))
+                    command = [job["latexmk_path"], "-norc", ENGINES[job["engine"]], "-no-shell-escape",
+                               "-interaction=nonstopmode", "-halt-on-error" if job["strict"] else "-f", "-file-line-error",
+                               "-synctex=1", "-outdir=" + str(output), "./" + Path(job["main"]).name]
+                    # latexmk checks timestamps; force a pass if a recorded external
+                    # dependency was replaced while retaining its modification time.
+                    if state.get("last_success"):
+                        old = self._read_json(self.root / state["last_success"] / "job.json")
+                        if any(self._file_stamp(path) != stamp for path, stamp in old.get("dependencies", {}).items()):
+                            command.insert(1, "-g")
+                    pdf = output / (Path(job["main"]).stem + ".pdf")
+                    before_pdf = self._file_stamp(pdf)
+                    job["phase"] = "compiling"
+                    with (folder / "compile.log").open("wb") as log:
+                        code, _ = self._run_process(job, command, timeout=self.timeout, cwd=directory, env=env,
+                                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                    content = (folder / "compile.log").read_text(encoding="utf-8", errors="replace")
+                    diagnostics = compile_diagnostics(content)
+                    # A failed incremental build must not expose the previous PDF.
+                    has_pdf = complete_pdf(pdf) and (not code and not diagnostics["error"] or self._file_stamp(pdf) != before_pdf)
+                    if job["marked"] and (code or diagnostics["error"] or not has_pdf):
+                        self._check_cancelled(job)
+                        self._copy_tree(folder / "unmarked", folder / "source")
+                        inputs = self._sync_inputs(job, workspace, inputs)
+                        shutil.rmtree(output)
+                        output.mkdir()
+                        with (folder / "compile.log").open("wb") as log:
+                            remaining = self.timeout - (time.monotonic() - started)
+                            if remaining <= 0:
+                                raise ReviewError(f"Preview process exceeded {self.timeout} seconds.")
+                            code, _ = self._run_process(job, command, timeout=remaining, cwd=directory, env=env,
+                                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                        content = (folder / "compile.log").read_text(encoding="utf-8", errors="replace")
+                        diagnostics, has_pdf = compile_diagnostics(content), complete_pdf(pdf)
+                        job.update(marked=False, line_offsets={})
+                        for change in job["changes"]:
+                            if change["highlighted"]:
+                                change.update(highlighted=False, note="Coloring disabled after a LaTeX error; displaying the unmarked preview.")
+                        job["warnings"].append("Pending edit coloring was disabled after a LaTeX error. The unmarked source was compiled instead.")
+                    self._check_cancelled(job)
+                    self._copy_tree(output, folder / "output")
+                    job["dependencies"] = self._dependencies(output, directory)
+                status = ("succeeded" if code == 0 and not diagnostics["error"] else "with_errors") if has_pdf else "failed"
+                if status == "with_errors":
+                    job["warnings"].append("LaTeX reported errors. This PDF may contain incomplete content or incorrect formatting. Read the compilation log.")
+                with self.lock:
+                    self._check_cancelled(job)
+                    job.update(status=status, phase="ready" if has_pdf else "finished", log=content[-100000:],
+                               seconds=round(time.monotonic() - started, 2), exit_code=code, **diagnostics,
+                               details_status="pending" if has_pdf else "unavailable",
+                               pdf="/api/previews/" + job_id + "/pdf" if has_pdf else None)
+                    self._persist(job)
+                    if status == "succeeded":
+                        if not cached:
+                            state.update(inputs=inputs, dirty=False, last_success=job_id)
+                            self._write_json(workspace / "state.json", state)
+                        index[job["content_key"]] = job_id
+                        self._write_json(self.root / "cache.json", index)
             if has_pdf:
-                self._locate_changes(job, pdf)
-            with self.lock:
-                self._check_cancelled(job)
-                job.update(status=status, phase="finished", log=content[-100000:], seconds=round(time.monotonic() - started, 2),
-                           pages=pages,
-                           exit_code=code, **diagnostics,
-                           pdf="/api/previews/" + job_id + "/pdf" if has_pdf else None)
+                self._enrich(job_id)
         except Exception as exc:
             with self.lock:
                 if not self.cancelled[job_id].is_set():
-                    partial = (folder / "compile.log").read_text(errors="replace") if (folder / "compile.log").exists() else ""
-                    job.update(status="failed", phase="finished", log=partial[-90000:] + "\n" + str(exc), pdf=None,
-                               **(compile_diagnostics(partial) | {"error": str(exc)}))
+                    if job.get("pdf"):
+                        job.update(details_status="unavailable", phase="ready")
+                        job["warnings"].append("Optional preview details failed: " + str(exc))
+                    else:
+                        log = self._checked(folder / "compile.log")
+                        partial = log.read_text(errors="replace") if log.exists() else ""
+                        job.update(status="failed", phase="finished", log=partial[-90000:] + "\n" + str(exc), pdf=None,
+                                   **(compile_diagnostics(partial) | {"error": str(exc)}))
+        finally:
+            with self.lock:
+                self._persist(job)
+
+    def details(self, job_id: str, pages: bool = False) -> dict:
+        """Request optional raster pages without recompiling or replacing the PDF."""
+        if not isinstance(pages, bool):
+            raise ReviewError("Rendered pages must be true or false.")
+        with self.condition:
+            job = self.get(job_id)
+            if self.closed:
+                raise ReviewError("The preview compiler has stopped.", 503)
+            if not job.get("pdf"):
+                raise ReviewError("Wait for a completed PDF before requesting rendered pages.", 409)
+            if job_id != self.latest and (self.pending or self.active and self.active != job_id):
+                raise ReviewError("A newer preview is being prepared.", 409)
+            if job_id not in self.jobs:
+                self.jobs[job_id] = job
+                self.cancelled[job_id] = threading.Event()
+            job = self.jobs[job_id]
+            job["want_pages"] = job.get("want_pages", False) or pages
+            if pages and not job.get("render_attempted"):
+                if self.active != job_id:
+                    self.cancelled[job_id].clear()
+                    self.pending_details.add(job_id)
+                job["details_status"] = "pending"
+                self.running = True
+                self._persist(job)
+                self.condition.notify()
+            return dict(job)
+
+    def _enrich(self, job_id):
+        job = self.jobs[job_id]
+        try:
+            self._check_cancelled(job)
+            job["details_status"] = "running"
+            pdf = self.pdf(job_id)
+            started = time.monotonic()
+            self._locate_changes(job, pdf)
+            job["mapping_seconds"] = round(time.monotonic() - started, 2)
+            with self.lock:
+                self._check_cancelled(job)
+                render = job.get("want_pages") and not job.get("render_attempted")
+            if render:
+                started = time.monotonic()
+                source = job.get("pages_source")
+                old = self._read_json(self.root / source / "job.json") if self._valid_id(source) else {}
+                if old.get("pages") and old.get("render_attempted"):
+                    self._copy_tree(self.root / source / "pages", self.root / job_id / "pages")
+                    job["pages"] = [f"/api/previews/{job_id}/pages/{i}" for i in range(1, len(old["pages"]) + 1)]
+                else:
+                    job["pages"] = self._render_pages(job, pdf)
+                job.update(render_attempted=True, render_seconds=round(time.monotonic() - started, 2))
+            with self.condition:
+                self._check_cancelled(job)
+                job.update(details_status="ready", phase="ready")
+                # A viewer switch may arrive just after the render decision above.
+                if job.get("want_pages") and not job.get("render_attempted"):
+                    job["details_status"] = "pending"
+                    self.pending_details.add(job_id)
+        except Exception as exc:
+            with self.lock:
+                if not self.cancelled[job_id].is_set():
+                    job.update(details_status="unavailable", phase="ready")
+                    job["warnings"].append("Optional preview details failed: " + str(exc))
         finally:
             with self.lock:
                 self._persist(job)
@@ -342,10 +687,10 @@ class PreviewManager:
             if time.monotonic() >= deadline:
                 job["warnings"].append("Some PDF locations are unavailable because source mapping reached its time limit.")
                 break
-            if not change["path"].endswith(".tex"):
+            if change.get("page") or not change["path"].endswith(".tex"):
                 continue
             line = change["line"] + job["line_offsets"].get(change["path"], 0)
-            source = self.root / job["id"] / "source" / change["path"]
+            source = self._checked(Path(job.get("synctex_source", self.root / job["id"] / "source")) / change["path"])
             try:
                 records = self._sync(job, ["view", "-i", f"{line}:0:{source}", "-o", str(pdf)])
                 # Shipout can assign a new paragraph's line number to headers/footers
@@ -396,7 +741,7 @@ class PreviewManager:
         # Both renderer adapters use 120 dpi; SyncTeX coordinates use 72 dpi.
         point = f"{page}:{x * width * 72 / 120:.3f}:{y * height * 72 / 120:.3f}:{self.pdf(job_id)}"
         records = self._sync(job, ["edit", "-o", point])
-        snapshot = self.root / job_id / "source"
+        snapshot = self._checked(Path(job.get("synctex_source", self.root / job_id / "source")))
         for record in records:
             if "Input" not in record or "Line" not in record:
                 continue
@@ -407,7 +752,7 @@ class PreviewManager:
             path = str(source.relative_to(snapshot.resolve())).replace(os.sep, "/")
             try:
                 line = int(record["Line"]) - job.get("line_offsets", {}).get(path, 0)
-                before = self.store.repo.read(path)
+                before = self.store.repo.read_optional(path)
             except (ValueError, ReviewError):
                 continue
             if line < 1:
@@ -421,10 +766,12 @@ class PreviewManager:
                       abs(change["y"] - y * height * 72 / 120) < 6]
             if hunk_id is None and nearby:
                 hunk_id = min(nearby, key=lambda c: abs(c["y"] - y * height * 72 / 120))["id"]
-            if baseline_line > max(1, len(before.splitlines())) and hunk_id is None:
+            if baseline_line > max(1, len((before or "").splitlines())) and hunk_id is None:
+                continue
+            if before is None and hunk_id is None:
                 continue
             return {"proposal": job["proposal"], "revision": job["revision"], "hunk": hunk_id,
-                    "path": path, "line": baseline_line, "base_digest": digest(before)}
+                    "path": path, "line": baseline_line, "base_digest": digest(before) if before is not None else None}
         raise ReviewError("There is no editable source at this PDF location.", 404)
 
     @staticmethod
@@ -445,7 +792,9 @@ class PreviewManager:
 
     def _render_pages(self, job: dict, pdf: Path) -> list[str]:
         """Use installed CLI tools; the original PDF stays available even if rendering fails."""
-        pages = self.root / job["id"] / "pages"
+        pages = self._checked(self.root / job["id"] / "pages")
+        if pages.exists():
+            shutil.rmtree(pages)
         pages.mkdir()
         tools = self.available()
         if tools["renderer"] == "pdftoppm":
@@ -483,14 +832,16 @@ class PreviewManager:
             if job_id in self.jobs:
                 job = dict(self.jobs[job_id])
             else:
-                path = self.root / job_id / "job.json"
+                path = self._checked(self.root / job_id / "job.json")
                 if not path.is_file():
                     raise ReviewError("Preview not found.", 404)
                 job = json.loads(path.read_text())
                 if job["status"] == "running":
                     job.update(status="failed", log="Server restarted during compilation.", pdf=None)
+                elif job.get("details_status") in {"pending", "running"}:
+                    job.update(details_status="cancelled", phase="ready")
             if job["status"] == "running":
-                log = self.root / job_id / "compile.log"
+                log = self._checked(self.root / job_id / "compile.log")
                 if log.exists():
                     job["log"] = log.read_text(errors="replace")[-100000:]
             return job
@@ -499,10 +850,10 @@ class PreviewManager:
         job = self.get(job_id)
         if job["status"] not in {"succeeded", "with_errors"}:
             raise ReviewError("This build produced no preview PDF.", 404)
-        return self.root / job_id / "output" / (Path(job["main"]).stem + ".pdf")
+        return self._checked(self.root / job_id / "output" / (Path(job["main"]).stem + ".pdf"))
 
     def page(self, job_id: str, number: str) -> Path:
         job = self.get(job_id)
         if job["status"] not in {"succeeded", "with_errors"} or not number.isdigit() or not 1 <= int(number) <= len(job.get("pages", [])):
             raise ReviewError("Preview page not found.", 404)
-        return self.root / job_id / "pages" / f"page-{int(number)}.png"
+        return self._checked(self.root / job_id / "pages" / f"page-{int(number)}.png")

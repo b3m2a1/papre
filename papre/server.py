@@ -10,9 +10,9 @@ from pathlib import Path
 import secrets
 import shutil
 import threading
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlencode, quote
 
-from .core import Repository, ReviewError, ReviewStore, digest, run_git
+from .core import Repository, ReviewError, ReviewStore, digest, run_git, media_type, content_bytes
 from .preview import PreviewManager
 from .queue import PatchQueue
 from .picker import pick_directory
@@ -47,7 +47,10 @@ PROMPT = """Review this scientific LaTeX manuscript for the requested changes.
 Preserve all numerical values, scientific meaning, equations, citations, labels, and LaTeX commands
 unless I explicitly ask to change them. Do not invent evidence or references. Explain uncertainty.
 Return a standard unified diff against the supplied CURRENT working-tree text, using
---- a/path and +++ b/path headers and @@ hunks. Modify existing source files only.
+--- a/path and +++ b/path headers and @@ hunks. For text file creation/deletion use
+/dev/null on the absent side and standard Git new/deleted file mode headers.
+Related UTF-8/LF data and code files can be included in the same review.
+For binary file changes include a complete git diff --binary payload, not a difference notice.
 Alternatively return valid JSON: {\"title\":\"…\",\"rationale\":\"…\",\"edits\":[
 {\"path\":\"main.tex\",\"search\":\"exact unique source text\",\"replace\":\"replacement text\"}]}.
 Escape LaTeX backslashes correctly in JSON. Keep the patch separate from your explanation.
@@ -58,8 +61,9 @@ CODE_PROMPT = """Review this code repository for the requested changes.
 Preserve existing behavior unless I explicitly request a change. Explain tradeoffs and
 uncertainty separately. Do not run, build, or deploy code as part of patch review.
 Return a standard unified diff against the supplied CURRENT working-tree text, using
---- a/path and +++ b/path headers and @@ hunks. Modify existing UTF-8/LF text files only;
-do not create, delete, rename files, change modes, or modify hidden paths or review_queue.
+--- a/path and +++ b/path headers and @@ hunks. For UTF-8/LF text file creation/deletion,
+use /dev/null on the absent side and regular Git new/deleted file mode headers.
+Do not rename files, change existing modes, or modify hidden paths or review_queue.
 Alternatively return valid JSON: {"title":"…","rationale":"…","edits":[
 {"path":"src/main.py","search":"exact unique source text","replace":"replacement text"}]}.
 Keep the patch separate from your explanation.
@@ -81,7 +85,7 @@ class BrowserSession:
     demo: bool = False
     mode: str = "latex"
     mode_preference: str = "auto"
-    allow_write: bool = False
+    allow_write: bool = True
     id: str | None = None
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     lock: object = field(default_factory=threading.RLock)
@@ -129,7 +133,7 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         elif mode == "auto":
             # Defer TeX discovery until a LaTeX repository is attached.
             mode = "code"
-        allow_write = store.allow_write if store else False
+        allow_write = store.allow_write if store else True
         resources = self._resources(store.repo.root, mode, store) if store else None
         self.default = BrowserSession(resources=resources, main=main, demo=demo, mode=mode,
                                       mode_preference=mode_preference, allow_write=allow_write)
@@ -220,7 +224,7 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         finally:
             self.picker_lock.release()
 
-    def attach(self, path, allow_write=False, main="main.tex", mode=None, context=None):
+    def attach(self, path, allow_write=True, main="main.tex", mode=None, context=None):
         context = context or self.default
         mode = "auto" if mode is None else mode
         if not isinstance(path, str) or not isinstance(allow_write, bool) or not isinstance(main, str) or not isinstance(mode, str) or mode not in {"auto", "latex", "code"}:
@@ -242,12 +246,20 @@ class ReviewHTTPServer(ThreadingHTTPServer):
         context = context or self.default
         with context.lock:
             store = context.store
-            files = store.repo.files() if store else []
+            files, context_files = [], []
+            for name in store.repo.files(source_only=False) if store else []:
+                try:
+                    info = store.repo.inspect(name)
+                except ReviewError:
+                    continue
+                files.append(name)
+                if info['kind'] == 'text':
+                    context_files.append(name)
             main = (context.main if context.main in files else next((f for f in files if f.endswith(".tex")), "")) if context.mode == "latex" else ""
             return {"id": context.id, "mode": context.mode, "mode_preference": context.mode_preference,
                     "token": context.token, "repo": store.repo.status() if store else None,
                     "repo_key": context.repo_key,
-                    "files": files, "main": main, "allow_write": context.allow_write if store else False,
+                    "files": files, "context_files": context_files, "main": main, "allow_write": context.allow_write,
                     "demo": context.demo, "browse_root": str(self.browse_root) if self.browse_root else None,
                     "browse_start": str(self.browse_start), "compiler": PreviewManager.available() if context.mode == "latex" else None,
                     "queue": context.queue.list() if context.queue else {"entries": [], "archives": []},
@@ -299,10 +311,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         nonce = getattr(self, "style_nonce", None)
         style_policy = "style-src 'self'" + (f" 'nonce-{nonce}'" if nonce else "") + "; "
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; " + style_policy +
-                         "img-src 'self' data:; frame-src 'self'; object-src 'self'; base-uri 'none'; frame-ancestors 'self'")
+        policy = ("default-src 'self'; script-src 'self'; " + style_policy +
+                  "img-src 'self' data:; frame-src 'self'; object-src 'self'; base-uri 'none'; frame-ancestors 'self'")
+        self.send_header("Content-Security-Policy", (extra or {}).get('Content-Security-Policy', policy))
         for key, value in (extra or {}).items():
-            self.send_header(key, value)
+            if key.lower() != 'content-security-policy':
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -354,6 +368,14 @@ class Handler(BaseHTTPRequestHandler):
         return job | {"pdf": job["pdf"] + query if job.get("pdf") else None,
                       "pages": [url + query for url in job.get("pages", [])]}
 
+    def _send_asset(self, name, content, kind, mime):
+        extra = {}
+        if kind == 'binary':
+            extra['Content-Disposition'] = "attachment; filename*=UTF-8''" + quote(Path(name).name, safe='')
+        elif mime == 'image/svg+xml':
+            extra['Content-Security-Policy'] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; frame-ancestors 'self'"
+        return self.send(content_bytes(name, content, kind == 'binary'), content_type=mime, extra=extra)
+
     def _get(self):
         parsed = urlsplit(self.path)
         path, query = parsed.path, parse_qs(parsed.query)
@@ -369,12 +391,52 @@ class Handler(BaseHTTPRequestHandler):
             if not store:
                 raise ReviewError("Choose a repository first.", 409)
             return self.send({"text": self.context.queue.text(query.get("path", [""])[0])})
+        if path.startswith('/api/queue/') and path.rsplit('/', 1)[-1] in {'inspect', 'file', 'asset'}:
+            parts = path.split('/')
+            if not store or len(parts) != 5:
+                raise ReviewError('Choose a queued patch to inspect.', 404)
+            if parts[4] == 'inspect':
+                return self.send(self.context.queue.inspect(parts[3]))
+            name, expected = query.get('path', [''])[0], query.get('hash', [''])[0]
+            info = self.context.queue.changed_file(parts[3], name, expected)
+            content = info.pop('content')
+            if parts[4] == 'asset':
+                if info['kind'] == 'text':
+                    raise ReviewError('Open this file as text.', 404)
+                return self._send_asset(name, content, info['kind'], info['mime'])
+            if info['kind'] == 'text':
+                info['text'] = content
+            else:
+                info['url'] = '/api/queue/' + parts[3] + '/asset?' + urlencode({'path': name, 'hash': expected,
+                    **({'session': self.context.id} if self.context.id else {})})
+            return self.send(info)
+        if path == '/api/asset':
+            if not store:
+                raise ReviewError('Choose a repository first.', 409)
+            name = query.get('path', [''])[0]
+            info = store.repo.inspect(name)
+            if info['kind'] == 'text':
+                raise ReviewError('Choose a binary or image/PDF file.', 404)
+            content = store.repo.read_optional(name, binary=info['kind'] == 'binary')
+            return self._send_asset(name, content, info['kind'], info['mime'])
+        if path == '/api/reconcile/asset':
+            if not store:
+                raise ReviewError('Choose a repository first.', 409)
+            try:
+                reference = json.loads(query.get('reference', [''])[0])
+            except (ValueError, TypeError) as exc:
+                raise ReviewError('Invalid reconciliation reference.') from exc
+            info = self.context.queue.reconciliation_asset(reference, query.get('path', [''])[0],
+                query.get('side', [''])[0], query.get('base', [''])[0])
+            return self._send_asset(info['path'], info['content'], info['kind'], info['mime'])
         if path == "/api/file":
             if not store:
                 raise ReviewError("Choose a repository first.", 409)
             name = query.get("path", [""])[0]
-            text = store.repo.read(name)
-            return self.send({"path": name, "text": text, "base_digest": digest(text)})
+            info = store.repo.inspect(name)
+            if info['kind'] in {'media', 'binary'}:
+                info['url'] = '/api/asset?' + urlencode({'path': name, **({'session': self.context.id} if self.context.id else {})})
+            return self.send(info)
         if path == "/api/proposals":
             return self.send(store.list() if store else [])
         if path == "/api/events":
@@ -383,7 +445,16 @@ class Handler(BaseHTTPRequestHandler):
             parts = path.split("/")
             proposal = store.get(parts[3])
             if len(parts) == 4:
-                return self.send(proposal | {"counts": store.counts(proposal)})
+                return self.send(store.public(proposal))
+            if len(parts) == 5 and parts[4] == 'asset':
+                name, side = query.get('path', [''])[0], query.get('side', [''])[0]
+                file = next((f for f in proposal['files'] if f['path'] == name and f.get('kind') in {'media', 'binary'}), None)
+                if file is None or side not in {'before', 'after'}:
+                    raise ReviewError('Choose a reviewed image/PDF side.', 404)
+                content = file['before'] if side == 'before' else (None if file.get('operation') == 'delete' else file['hunks'][0]['new'])
+                if content is None:
+                    raise ReviewError('The file is absent on this side.', 404)
+                return self._send_asset(name, content, file['kind'], file['mime'])
             if len(parts) == 5 and parts[4] == "patch":
                 selection = query.get("selection", ["accepted"])[0]
                 patch = store.patch(proposal, selection)
@@ -436,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/directory-picker":
             return self.send(self.server.choose_directory(data.get("path")))
         if path == "/api/repository":
-            return self.send(self.server.attach(data.get("path"), data.get("allow_write", False), data.get("main", "main.tex"), data.get("mode"), self.context))
+            return self.send(self.server.attach(data.get("path"), data.get("allow_write", self.context.allow_write), data.get("main", "main.tex"), data.get("mode"), self.context))
         if not store:
             raise ReviewError("Choose a repository first.", 409)
         if path.endswith(("/apply", "/undo")) and not self.context.allow_write:
@@ -459,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(self.context.queue.reconcile(data.get("entry"), data.get("path"), data.get("placements")))
         if path == "/api/reconcile/save":
             return self.send(self.context.queue.save_reconciliation(data.get("reference"), data.get("bases"),
-                                                                   data.get("results"), data.get("placements")))
+                                                                   data.get("results"), data.get("placements"), data.get("resolutions")))
         if path.startswith("/api/queue/"):
             parts = path.split("/")
             if len(parts) != 5:
@@ -492,7 +563,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"cancelled": True})
         if path == "/api/previews":
             return self.send(self._preview(self.context.previews.start(data.get("main", ""), data.get("engine", "pdflatex"),
-                             data.get("selection", "working"), data.get("proposal"), data.get("revision"), data.get("strict", False))), 202)
+                             data.get("selection", "working"), data.get("proposal"), data.get("revision"), data.get("strict", False), data.get("pages", False))), 202)
+        if path.startswith("/api/previews/") and path.endswith("/details"):
+            parts = path.split("/")
+            if len(parts) != 5:
+                raise ReviewError("Not found.", 404)
+            return self.send(self._preview(self.context.previews.details(parts[3], data.get("pages", False))), 202)
         if path.startswith("/api/previews/") and path.endswith("/source"):
             parts = path.split("/")
             if len(parts) != 5:
@@ -520,7 +596,7 @@ class Handler(BaseHTTPRequestHandler):
                 proposal = store.undo(proposal_id, data.get("revision"))
             else:
                 raise ReviewError("Not found.", 404)
-            return self.send(proposal | {"counts": store.counts(proposal)})
+            return self.send(store.public(proposal))
         raise ReviewError("Not found.", 404)
 
 def make_demo(state_base: Path, mode="latex") -> Path:
@@ -548,7 +624,10 @@ def main():
                         help="Review mode (default: auto); LaTeX when the repository root has .tex files, otherwise code")
     parser.add_argument("--main", default="main.tex", help="Repository-relative main document")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--allow-write", action="store_true", help="Enable explicit Apply and Undo actions")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--allow-write", dest="allow_write", action="store_true", help="Enable explicit Apply and Undo actions (default)")
+    actions.add_argument("--read-only", dest="allow_write", action="store_false", help="Disable Apply and Undo actions")
+    parser.set_defaults(allow_write=True)
     parser.add_argument("--state-dir", type=Path, help="Parent of review state folders, outside the attached repository")
     parser.add_argument("--browse-root", type=Path, help="Optional boundary for repository selection; by default any local directory is accessible")
     parser.add_argument("--check", action="store_true", help="Report tools for the chosen mode without starting a server")
@@ -572,10 +651,12 @@ def main():
             repo = Repository(make_demo(state_base, mode) if args.demo else args.repo.expanduser(), mode)
             key = hashlib.sha256(str(repo.root).encode()).hexdigest()[:16]
             state = state_base / "repositories" / key
-            store = ReviewStore(repo, state, args.allow_write or args.demo)
+            store = ReviewStore(repo, state, args.allow_write)
             store.recover()
         server = ReviewHTTPServer(("127.0.0.1", args.port), store, args.main, args.demo,
                                   args.browse_root, state_base, mode=args.mode)
+        if store is None:
+            server.default.allow_write = args.allow_write
         if args.demo and not server.queue.list()["entries"]:
             filename = "code-example.patch" if mode == "code" else "example.patch"
             server.queue.enqueue((DEMO / filename).read_text(), "Example code edits" if mode == "code" else "Example manuscript edits")

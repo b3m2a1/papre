@@ -92,7 +92,7 @@ def main():
                     expect(page.locator("#directory-path")).to_have_value(str(repo_path))
                 assert not queue.exists()
                 page.screenshot(path=str(qa / "directory-picker-fallback.png"))
-                page.locator("#repo-write").check()
+                expect(page.locator("#repo-write")).to_be_checked()
                 page.get_by_role("button", name="Attach repository", exact=True).click()
                 expect(page.locator("#repo-dialog dialog")).not_to_be_visible()
                 review_session = server.sessions[page.evaluate("sessionStorage.getItem('papre.session')")]
@@ -150,12 +150,16 @@ def main():
                 assert (queue / "Example-manuscript-edits.patch").read_text() == original_patch
                 assert (repo_path / "main.tex").read_text() == before
                 expect(page.locator('.hunk .change-location').first).to_contain_text('PDF p. 1')
+                expect(page.locator('.hunk .change-location').last).to_contain_text('PDF p. 2')
                 job = review_session.previews.get(review_session.previews.latest)
+                assert not job['pages'], 'Native PDF should not eagerly rasterize pages'
+                assert not (review_session.previews.root / job['id'] / 'pages').exists()
                 assert all(change['highlighted'] for change in job['changes'])
                 assert [change['page'] for change in job['changes']] == [1, 1, 2]
                 page.locator('.hunk').first.get_by_role('button', name='Scroll to Section', exact=True).click()
                 expect(page.locator('#pdf-frame')).to_have_attribute('src', job['pdf'] + '?session=' + review_session.id + '#page=1')
                 expect(page.locator('#pdf-location')).to_contain_text('source ¶')
+                expect(page.locator('#open-pdf')).to_have_attribute('href', job['pdf'] + '?session=' + review_session.id + '#page=1')
                 # The native viewer remains default; the image alternative supports reverse navigation.
                 open_settings()
                 page.locator('#pdf-viewer').select_option('pages')
@@ -163,6 +167,7 @@ def main():
                 change = job['changes'][-1]
                 page.locator('.hunk').last.get_by_role('button', name='Scroll to Section', exact=True).click()
                 image = page.locator(f'#pdf-pages img[data-page="{change["page"]}"]')
+                expect(image).to_be_visible(timeout=45000)
                 image.evaluate('image => image.decode()')
                 factor = image.bounding_box()['width'] / image.evaluate('image => image.naturalWidth') * 120 / 72
                 image.dblclick(position={'x': (change['x'] + 2) * factor, 'y': (change['y'] - 2) * factor})
@@ -447,7 +452,7 @@ def main():
                 external = queue / "External.patch"
                 external.write_text(original_patch)
                 expect(page.locator("#queue-list")).to_contain_text("External", timeout=10000)
-                page.locator("#queue-list").get_by_role("button", name="External External.patch · pending").click()
+                page.locator("#queue-list").get_by_role("button", name=re.compile(r"^External External\.patch ·")).click()
                 expect(page.locator("article.hunk")).to_have_count(3)
                 external.write_text(original_patch.replace("an increase in the", "a substantial increase in the"))
                 expect(page.locator("#changes")).to_contain_text("a substantial increase", timeout=10000)
@@ -477,6 +482,17 @@ def main():
                 original_region = editor.locator('source-editor').evaluate('element => element.value')
                 editor.get_by_role('textbox').fill(original_region.replace('This document', 'A discarded document'))
                 expect(page.locator('#accept-all button')).to_be_disabled()
+                region_input = editor.locator('source-editor')
+                draft = region_input.evaluate('element => element.value')
+                region_input.evaluate('element => {window.retainedRegionEditor = element.view}')
+                owner = page.locator('review-diff').first
+                owner.get_by_role('button', name='Hide Original', exact=True).click()
+                expect(editor.locator('.region-original')).not_to_be_visible()
+                assert region_input.evaluate('element => element.value') == draft
+                assert region_input.evaluate('element => element.view === window.retainedRegionEditor')
+                page.screenshot(path=str(qa / 'update-only-context-editor.png'), full_page=True)
+                owner.get_by_role('button', name='Show Original', exact=True).click()
+                expect(editor.locator('.region-original')).to_be_visible()
                 editor.get_by_role('button', name='Cancel edit', exact=True).click()
                 expect(editor).to_have_count(0)
                 assert review_session.store.get(review_id)['revision'] == current['revision']
@@ -509,6 +525,7 @@ def main():
                 records = review_session.previews._sync(job, ['view', '-i', f'{target_line + job["line_offsets"].get("main.tex", 0)}:0:{review_session.previews.root / job["id"] / "source/main.tex"}', '-o', str(review_session.previews.pdf(job['id']))])
                 location = next(r for r in records if float(r.get('H', '0')) > 0 and float(r.get('W', '0')) > 0)
                 image = page.locator(f'#pdf-pages img[data-page="{location["Page"]}"]')
+                expect(image).to_be_visible(timeout=45000)
                 image.evaluate('image => image.decode()')
                 factor = image.bounding_box()['width'] / image.evaluate('image => image.naturalWidth') * 120 / 72
                 image.dblclick(position={'x': (float(location['x']) + 4) * factor, 'y': (float(location['y']) - 2) * factor})

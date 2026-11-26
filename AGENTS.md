@@ -20,6 +20,14 @@ computer; the app does not call an LLM service.
   in `frontend/`. Ship the pinned bundle and dependency licenses. A free CDN
   component is allowed if needed, but prefer the existing custom components and
   avoid adding a framework for routine changes.
+- Offer Hide Original / Show Original per file in the split review. Collapse the
+  original labels, context, changes, and inline editor column together so Update
+  uses the full width. Toggle visibility without rebuilding CodeMirror or changing
+  review decisions, unsaved text, selection, or undo history. Retain visibility
+  through review/context rerenders in the attached window; keep a restore control.
+- Enable Apply/Undo by default in the chooser, launch options, and new windows.
+  Honor an explicitly unchecked option or --read-only independently per window;
+  source still changes only after the user explicitly clicks Apply or Undo.
 - Preserve explicit Accept, Reject, Edit, Skip, Archive, Apply, and Undo actions.
   Review decisions do not directly modify manuscript source.
 - Keep Git staging, commits, pulls, pushes, and Overleaf sync under user control.
@@ -39,10 +47,14 @@ queue when that location and action are authorized by the user's request.
 3. Produce a Git-style unified diff with `--- a/path`, `+++ b/path`, and valid
    `@@` hunks and context. Exact-match JSON with `edits` containing `path`,
    `search`, and `replace` is also supported; escape LaTeX backslashes in JSON.
-4. Modify only existing UTF-8/LF `.tex`, `.bib`, `.sty`, `.cls`, or `.bst` files.
-   In code mode, other existing UTF-8/LF text files are supported, including code,
-   configuration, documentation, and extensionless files. Do not execute them.
-   File creation/deletion, renames, binary changes, mode changes, hidden paths,
+4. Both modes can modify, create, or delete nonhidden UTF-8/LF text files,
+   including LaTeX, code, JSON/data, configuration, documentation, and extensionless
+   files. Mode controls compilation, not file eligibility. Do not execute them.
+   Use standard unified diffs with `/dev/null` on the absent side for creation/deletion.
+   Both modes also review binary files as complete-file decisions: render known
+   image/PDF formats and offer a download for other types.
+   Include full `git diff --binary` payloads; a binary-difference notice has no data.
+   Renames, changes to existing modes, hidden paths,
    symlinks, and changes inside `review_queue` are unsupported patch operations.
 5. Save an authorized suggestion as a uniquely named `.patch`, `.diff`, or `.json`
    file directly inside the manuscript's `review_queue/`, or return it for the
@@ -92,6 +104,16 @@ queue when that location and action are authorized by the user's request.
   pending decisions and preserves the previous queue version; archive revival must
   create a new queue entry while retaining the archive. Never write source/index
   during preparation or reconciliation. Disable edits while saving.
+  Reconcile mixed patches per file. Offer Keep current file to omit just that file,
+  retaining the others and preserving unsaved text when toggled back. Keep range
+  confirmation and conflict checks for included text files. Offer Keep current file /
+  Use incoming file for complete binary/media choices; render through asset-viewer,
+  never CodeMirror. Reconstruct incoming bytes with Git in isolated state, serve them
+  through session-scoped, patch/source-guarded URLs, and keep blobs out of plan JSON.
+  Require explicit choices for existing creation targets or changed deletions; omit
+  already-matching assets. Unreconstructable files can be kept unchanged so other
+  changes remain reviewable. Validate all source digests, even omitted files, on save;
+  an all-omitted plan must not replace the queue entry.
 - Double-clicking unchanged update/context lines or full-file source opens the
   shared inline source-region editor. Keep its original column read-only. Bound
   paragraph/section edits at existing hunks, derive new pending hunks against the
@@ -104,10 +126,51 @@ queue when that location and action are authorized by the user's request.
   `review_queue/processed/` with its review receipt. All-rejected patches are empty.
 - Apply changes only accepted source text, leaves Git's index unchanged, and
   refuses a stale baseline. Undo refuses to overwrite subsequent edits.
+- Group modified text under Text changes and complete-file operations under File
+  changes. Created/deleted files have a collapsed Open To See Changed File section
+  with decisions available outside it. Reuse the existing reviewer/viewer for text,
+  known media, and binary-download fallback; load content lazily and preserve drafts,
+  selection, undo, and open state when collapsing or rerendering.
+- Review each file creation/deletion as one complete-file change. Rejecting a
+  creation leaves it absent; rejecting a deletion keeps the entire file. Creation
+  content is editable, including empty files; deletion content is not partially
+  editable. Preserve missing-versus-empty state in export, Apply/Undo, interrupted
+  operation recovery, reconciliation, and preview snapshots. A created target must
+  still be absent before Apply. Never overwrite recreated/deleted/edited paths on
+  Undo. Keep regular executable bits on newly created or restored deleted files;
+  continue rejecting symlinks, submodules, and changes to existing file modes.
+- Permit Open patch inspection for inapplicable entries, with raw text rendered
+  as text and safe links to existing targets, for all regular file types. Reconstruct complete added/deleted contents from their
+  individual diff in isolation, even when other hunks are stale or targets are
+  absent. Expose it in the same Open To See Changed File section, read-only, with
+  queue-hash and repository guards. Never apply other hunks during inspection.
+  Preserve missing-modified-target explanations and all path guards.
+- Render supported image/PDF changes with the shared asset viewer in both modes;
+  use the same component to offer safe downloads for other binary formats.
+  Review each as one whole-file decision; never open encoded bytes in a text editor.
+  Keep durable binary baselines, selective export, Apply/Undo, and interrupted
+  recovery. Decode binary diffs using Git only in isolated workspaces; preserve
+  terminating blank lines and refuse silently ignored diff sections. Include
+  selected asset bytes in LaTeX snapshots without prose annotations. Do not send
+  base64 blobs to the browser or Copy LLM context. Serve SVG under a restrictive
+  policy and as an image; keep PDF browser viewing. Line merges are text-only.
 - PDF compilation uses a separate snapshot. Exclude queue artifacts from previews;
   retain disabled shell escape and compiler timeouts. A new PDF from an errored
   build is allowed as an explicitly marked error preview, never as a clean success.
   Reject incomplete outputs and never reuse a manuscript PDF as a failed build's output.
+- Keep all new compilation state under the repository's `review_queue/build`,
+  with a local ignore file. Exclude the queue/cache from source snapshots. Keep
+  stable per-settings latexmk workspaces and immutable completed build artifacts.
+  Preserve unchanged input mtimes, remove deleted inputs, and retain successful
+  auxiliary/bibliography state. Restore failed/cancelled workspaces from the last
+  successful build. Validate content and recorded external dependencies before
+  reusing a PDF, including across review IDs/restarts; invalidate changed tools,
+  settings, TeX search environment, and date-sensitive output. Serialize shared
+  cache writes across processes. Never expose an old PDF after a failed build.
+- Publish completed PDFs before optional mapping/raster work. Rasterize only on
+  request; viewer switches must not compile. Cancel optional work for newer builds
+  without invalidating an already published PDF. Metadata updates must preserve
+  the native iframe and page fragment. Keep cache path/symlink guards.
 - Compile from the selected main document's parent directory inside the snapshot,
   passing its filename to latexmk. Use that same directory for unmarked retries
   and SyncTeX queries. Resolve relative SyncTeX inputs from the build's recorded
@@ -115,8 +178,8 @@ queue when that location and action are authorized by the user's request.
   source paths. Keep compiler outputs in the separate build output directory.
 - Prepare previews when a patch opens or saved review content changes. Keep one
   compiler/rendering worker per repository; newer requests preempt older process
-  groups and discard intermediate queued builds. Reuse only matching settings,
-  review revisions, and repository inputs. A cancelled build must never publish
+  groups and discard intermediate queued builds. Reuse rendered content only with matching settings and repository inputs;
+  retain the requesting review revision and current navigation metadata. A cancelled build must never publish
   output or replace the current preview. Stop workers before closing their stores.
 - Display the latest completed preview automatically and reveal the first ready PDF
   by default. Respect an explicitly hidden preview pane; completed builds must still
@@ -128,6 +191,14 @@ queue when that location and action are authorized by the user's request.
   resize the PDF. Support outside-click and Escape dismissal with keyboard focus.
 - Preserve the browser PDF iframe and rendered-page alternative. Switching viewers
   should reuse the displayed PDF, without changing review state or recompiling it.
+  Preserve rendered-page scroll as a page/fraction and horizontal fraction, keyed
+  by repository and main document independently of patch/build IDs. Capture the
+  latest position when replacing a build; restore after earlier/target image sizes
+  settle. Reserve known image dimensions, clamp shortened documents, and let user
+  gestures cancel delayed restoration. Stale image loads must not move a new build.
+  Keep native page fragments across recompiles and leave the iframe unchanged for
+  metadata-only updates; never claim access to the plugin's private manual scrolling.
+  Preserve the native default and document the exact-restoration alternative.
 - Color only pending safe prose in disposable proposed-preview snapshots. Never add
   annotation markup to manuscript source or exported patches; accepted/rejected edits
   have no review color. Retry unmarked compilation if markup causes an error, within
@@ -169,8 +240,9 @@ python -m unittest discover -s tests -v
 ```
 
 The distribution, import package, and installed command are named `papre`.
-`papre --check` reports available Git, LaTeX engines, and PDF tools. Keep runtime
-state in the user data directory or an explicit `--state-dir`; never write it
+`papre --check` reports available Git, LaTeX engines, and PDF tools. Keep review
+state in the user data directory or an explicit `--state-dir`, and build state
+in the selected repository's `review_queue/build`; never write it
 beside installed package files. Include static files, logo assets, and demo fixtures when
 changing distribution configuration, and verify an installed build works from
 an unrelated working directory.

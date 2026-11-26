@@ -91,7 +91,7 @@ class CodeSessionTests(unittest.TestCase):
             session = client.attach(self.repos[0])
             self.assertIsNone(session['compiler'])
             self.assertEqual(session['main'], '')
-            self.assertEqual(set(session['files']), {'main.py', 'settings.toml', 'Makefile', 'main.tex'})
+            self.assertEqual(set(session['files']), {'main.py', 'settings.toml', 'Makefile', 'main.tex', 'binary.dat'})
             self.assertEqual(self.server.preview_managers, [])
             queued, proposal = self.proposal(client)
             hunk = proposal['files'][0]['hunks'][0]
@@ -106,9 +106,35 @@ class CodeSessionTests(unittest.TestCase):
             context = client.post('/api/context', {'files': ['main.py', 'settings.toml']})['text']
             self.assertIn('Review this code repository', context)
             self.assertNotIn('scientific LaTeX', context)
-            for name in ['binary.dat', '.hidden.py', 'link.py', '../main.py', '.git/config', 'review_queue/code.patch', 'windows.txt']:
+            self.assertNotIn('binary.dat', session['context_files'])
+            self.assertEqual(client.get('/api/file?path=binary.dat')['kind'], 'binary')
+            for name in ['.hidden.py', 'link.py', '../main.py', '.git/config', 'review_queue/code.patch', 'windows.txt']:
                 with self.subTest(name=name), self.assertRaises(HTTPError):
                     client.get('/api/file?' + urlencode({'path': name}))
+
+    def test_file_operations_use_review_permissions_without_staging_or_tex(self):
+        client = Client(self.url)
+        client.attach(self.repos[0])
+        current = (self.repos[0] / 'main.py').read_text()
+        index = run_git(self.repos[0], 'ls-files', '-s').stdout
+        with patch('papre.server.PreviewManager.available', side_effect=AssertionError('TeX discovery')):
+            queued = client.post('/api/import', {'patch': git_patch({'new/utility.py': (None, 'VALUE = 42\n'), 'main.py': (current, None)})})
+            proposal = client.post(f"/api/queue/{queued['id']}/open", {})['proposal']
+            self.assertEqual([f['operation'] for f in proposal['files']], ['create', 'delete'])
+            result = client.post(f"/api/queue/{queued['id']}/review", {'revision': proposal['revision'], 'decisions': [
+                {'id': f['hunks'][0]['id'], 'decision': 'accepted' if f['operation'] == 'create' else 'rejected'} for f in proposal['files']]})
+            with self.assertRaises(HTTPError) as caught:
+                client.post(f"/api/queue/{queued['id']}/apply", {'revision': result['proposal']['revision']})
+            self.assertEqual(caught.exception.code, 403)
+            self.assertFalse((self.repos[0] / 'new/utility.py').exists())
+            writer = Client(self.url)
+            writer.attach(self.repos[0], allow_write=True)
+            applied = writer.post(f"/api/queue/{queued['id']}/apply", {'revision': result['proposal']['revision']})
+            self.assertEqual((self.repos[0] / 'new/utility.py').read_text(), 'VALUE = 42\n')
+            self.assertEqual((self.repos[0] / 'main.py').read_text(), current)
+            writer.post(f"/api/queue/{queued['id']}/undo", {'revision': applied['proposal']['revision']})
+            self.assertFalse((self.repos[0] / 'new/utility.py').exists())
+            self.assertEqual(run_git(self.repos[0], 'ls-files', '-s').stdout, index)
 
     def test_automatic_attachment_uses_root_files_and_never_probes_tex_for_code(self):
         repo = self.repos[0]
@@ -218,7 +244,7 @@ class CodeSessionTests(unittest.TestCase):
         self.assertEqual(clone.session['repo']['root'], str(self.repos[0]))
         old_token = original.session['token']
         clone.attach(self.repos[1], mode='latex')
-        self.assertEqual(clone.get('/api/session')['files'], ['main.tex'])
+        self.assertEqual(set(clone.get('/api/session')['files']), {'main.py', 'settings.toml', 'Makefile', 'main.tex', 'binary.dat'})
         self.assertEqual(original.get('/api/session')['token'], old_token)
         self.assertEqual(original.get('/api/session')['repo']['root'], str(self.repos[0]))
         self.assertEqual(original.get('/api/session')['mode'], 'code')

@@ -130,9 +130,9 @@ class AnnotatedPreviewTests(unittest.TestCase):
 
     def compile(self):
         p = self.proposal
-        job = self.manager.start("main.tex", "pdflatex", "proposed", p["id"], p["revision"], strict=True)
+        job = self.manager.start("main.tex", "pdflatex", "proposed", p["id"], p["revision"], strict=True, pages=True)
         deadline = time.monotonic() + 60
-        while self.manager.get(job["id"])["status"] == "running" and time.monotonic() < deadline:
+        while (self.manager.get(job["id"])["status"] == "running" or self.manager.get(job["id"]).get("details_status") in {"pending", "running"}) and time.monotonic() < deadline:
             time.sleep(.05)
         result = self.manager.get(job["id"])
         self.assertEqual(result["status"], "succeeded", result["log"])
@@ -172,6 +172,23 @@ class AnnotatedPreviewTests(unittest.TestCase):
             self.manager.source_at(job["id"], 1, .5, .5)
         self.assertEqual(caught.exception.status, 409)
 
+    def test_identical_patch_reuses_pdf_with_new_review_ids_and_navigation(self):
+        first = self.compile()
+        pdf = self.manager.pdf(first["id"]).read_bytes()
+        self.proposal = self.store.import_patch((DEMO / "example.patch").read_text(), "Identical new review")
+        job = self.compile()
+        self.assertTrue(job["cache_hit"])
+        self.assertNotEqual(first["proposal"], job["proposal"])
+        self.assertNotEqual(first["changes"][0]["id"], job["changes"][0]["id"])
+        self.assertEqual(self.manager.pdf(job["id"]).read_bytes(), pdf)
+        if self.manager.available().get("synctex") and job["pages"]:
+            import struct
+            change = job["changes"][0]
+            width, height = struct.unpack(">II", self.manager.page(job["id"], str(change["page"])).read_bytes()[16:24])
+            result = self.manager.source_at(job["id"], change["page"], (change["x"] + 2) * 120 / 72 / width,
+                                           (change["y"] - 2) * 120 / 72 / height)
+            self.assertEqual(result["hunk"], change["id"])
+
     def test_failed_marked_build_retries_clean_source(self):
         run = self.manager._run_process
         injected = False
@@ -179,7 +196,7 @@ class AnnotatedPreviewTests(unittest.TestCase):
             nonlocal injected
             if not injected:
                 injected = True
-                source = self.manager.root / job["id"] / "source/main.tex"
+                source = Path(job["synctex_source"]) / "main.tex"
                 source.write_text("\\PapreMissingColorCommand\n" + source.read_text())
             return run(job, command, **kwargs)
         with patch.object(self.manager, "_run_process", side_effect=fail_first):
@@ -236,7 +253,7 @@ class AnnotatedPreviewTests(unittest.TestCase):
         line = next(i + 1 for i, text in enumerate(original.splitlines()) if text.startswith("The model uses"))
         hunks = self.proposal["files"][0]["hunks"]
         offset = sum(len(h["new"].splitlines()) - (h["end"] - h["start"]) for h in hunks if h["start"] < line - 1)
-        source = self.manager.root / job["id"] / "source/main.tex"
+        source = Path(job["synctex_source"]) / "main.tex"
         records = self.manager._sync(job, ["view", "-i", f"{line + offset + job['line_offsets'].get('main.tex', 0)}:0:{source}",
                                           "-o", str(self.manager.pdf(job["id"]))])
         record = next(r for r in records if float(r.get("H", "0")) > 0 and float(r.get("W", "0")) > 0)

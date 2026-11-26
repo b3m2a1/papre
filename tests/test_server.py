@@ -56,10 +56,24 @@ class ServerTests(unittest.TestCase):
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             job = self.get("/api/previews/" + job["id"])
-            if job["status"] != "running":
+            if job["status"] != "running" and job.get("details_status") not in {"pending", "running"}:
                 return job
             time.sleep(.1)
         self.fail("Preview did not finish within 35 seconds")
+
+    def test_apply_undo_defaults_on_and_explicit_opt_out_is_retained(self):
+        server = ReviewHTTPServer(("127.0.0.1", 0), browse_start=self.root, state_base=self.root / "default-write-state", mode="code")
+        try:
+            self.assertTrue(server.session()["allow_write"])
+            self.assertTrue(server.attach(str(self.repo_path), mode="code")["allow_write"])
+            self.assertFalse(server.attach(str(self.repo_path), allow_write=False, mode="code")["allow_write"])
+        finally:
+            server.server_close()
+        selected = self.post("/api/repository", {"path": str(self.repo_path)})
+        self.assertTrue(selected["allow_write"]); self.token = selected["token"]
+        selected = self.post("/api/repository", {"path": str(self.repo_path), "allow_write": False})
+        self.assertFalse(selected["allow_write"]); self.token = selected["token"]
+        self.assertFalse(self.post("/api/repository", {"path": str(self.repo_path)})["allow_write"])
 
     def test_logo_assets_are_served_without_an_attached_repository(self):
         server = ReviewHTTPServer(("127.0.0.1", 0), browse_start=self.root, state_base=self.root / "asset-state")
@@ -166,11 +180,11 @@ class ServerTests(unittest.TestCase):
         queued = self.post("/api/import", {"patch": git_patch({"main.tex": (self.base, self.base.replace("Original", "Suggested"))})})
         p = self.post(f"/api/queue/{queued['id']}/open", {})["proposal"]
         job = self.post("/api/previews", {"main": "main.tex", "engine": "pdflatex", "selection": "proposed",
-                                         "proposal": p["id"], "revision": p["revision"]})
+                                         "proposal": p["id"], "revision": p["revision"], "pages": True})
         job = self.wait_preview(job)
         self.assertEqual(job["status"], "succeeded", job["log"])
         self.assertEqual((self.repo_path / "main.tex").read_text(), self.base)
-        self.assertIn("Suggested", (self.root / "state/builds" / job["id"] / "source/main.tex").read_text())
+        self.assertIn("Suggested", (self.server.previews.root / job["id"] / "source/main.tex").read_text())
         self.assertFalse((self.repo_path / "main.pdf").exists())
         with urlopen(self.url + job["pdf"]) as response:
             self.assertEqual(response.headers["Content-Type"], "application/pdf")

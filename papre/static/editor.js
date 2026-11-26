@@ -75,7 +75,9 @@ export class ReconcileEditor extends HTMLElement {
     this.merge = new MergeView({parent: host,
       a: {doc: file.current, extensions: extensions(file.path, {readonly: true, label: `Current ${file.path}`})},
       b: {doc: file.result, extensions: extensions(file.path, {label: `Resolve ${file.path}`, change: text => {
-        file.result = text; this.renderChoices(); this.dispatchEvent(new Event('input', {bubbles: true}));
+        file.result = text;
+        if (text && file.operation && file.operation !== 'modify') file.result_exists = true;
+        this.renderChoices(); this.dispatchEvent(new Event('input', {bubbles: true}));
       }})}, highlightChanges: true, gutter: true, revertControls: 'a-to-b'});
     this.renderChoices();
   }
@@ -87,7 +89,10 @@ export class ReconcileEditor extends HTMLElement {
       const label = document.createElement('span'); label.textContent = `Conflict ${index + 1}`; row.append(label);
       for (const [label, text] of [['Keep current', item.current], ['Use patch', item.incoming]]) {
         const button = document.createElement('ui-button'); button.setAttribute('label', label);
-        button.addEventListener('click', () => this.merge.b.dispatch({changes: {from: item.from, to: item.to, insert: text}}));
+        button.addEventListener('click', () => {
+          if (this.file.operation && this.file.operation !== 'modify') this.file.result_exists = label === 'Keep current' ? this.file.current_exists : this.file.operation !== 'delete';
+          this.merge.b.dispatch({changes: {from: item.from, to: item.to, insert: text}});
+        });
         row.append(button);
       }
       this.choices.append(row);

@@ -3,10 +3,12 @@ import {revealPreview, setReviewMode} from './layout.js';
 import {conflicts} from './editor.js';
 let session, entry = null, proposal = null, sourcePath = null, busy = false, lastBuild = null, directory = null;
 let importFilename = null, warningEntry = null, toastTimer, polling = false, opening = 0, buildGeneration = 0, queueGeneration = 0;
-const drafts = new Map(), editing = new Set(), expanded = new Set();
+const drafts = new Map(), editing = new Set(), expanded = new Set(), hiddenOriginals = new Set(), expandedFiles = new Set();
 let previewRun = null, previewRequests = Promise.resolve(), waitingForPreview = false;
 let focusedChange = null, pdfTarget = '';
-let contextEdit = null, sourceText = '', sourceDigest = null, contextGeneration = 0;
+const pdfPositions = new Map();
+let displayedPdfKey = null, pendingPdfPosition = null, pdfPositionGeneration = 0;
+let contextEdit = null, sourceText = '', sourceDigest = null, sourceInfo = null, contextGeneration = 0;
 let browserSession = null;
 let reconciliation = null, archivedPath = null, reconcileGeneration = 0;
 const sessionUrl = path => {
@@ -47,7 +49,7 @@ async function refreshSession() {
   const next = await api('/api/session');
   const changedRepo = session && (session.repo_key !== next.repo_key || session.mode !== next.mode);
   session = next;
-  if (changedRepo) { invalidatePreview(); waitingForPreview = false; entry = proposal = sourcePath = null; contextEdit = null; contextGeneration++; drafts.clear(); editing.clear(); expanded.clear(); lastBuild = null; clearPreview(); }
+  if (changedRepo) { hiddenOriginals.clear(); expandedFiles.clear(); invalidatePreview(); waitingForPreview = false; entry = proposal = sourcePath = null; contextEdit = null; contextGeneration++; drafts.clear(); editing.clear(); expanded.clear(); lastBuild = null; clearPreview(); }
   $('#repo-path').textContent = session.repo?.root || 'No repository selected';
   $('#branch').textContent = session.repo?.branch || '';
   $('#repo-state').textContent = session.repo ? (session.repo.dirty ? 'Modified' : 'Clean') : '';
@@ -59,10 +61,11 @@ async function refreshSession() {
   $('#demo-patch').hidden = !session.demo;
   const selected = $('#main-file').value; $('#main-file').replaceChildren();
   if (session.mode === 'latex') {
-    for (const file of session.files.filter(path => path.endsWith('.tex'))) {
+    const mainFiles = [...new Set([...session.files, ...(proposal?.files || []).filter(file => file.operation === 'create').map(file => file.path)])].filter(path => path.endsWith('.tex'));
+    for (const file of mainFiles) {
       const option = node('option', '', file); option.value = file; $('#main-file').append(option);
     }
-    $('#main-file').value = session.files.includes(selected) ? selected : session.main;
+    $('#main-file').value = mainFiles.includes(selected) ? selected : mainFiles.includes(session.main) ? session.main : mainFiles[0] || '';
     for (const option of $$('#engine option')) option.disabled = !session.compiler.engines.includes(option.value);
     if (!session.compiler.engines.includes($('#engine').value)) $('#engine').value = session.compiler.engines[0] || 'pdflatex';
     $('#compiler-status').textContent = 'Detected engines: ' + (session.compiler.engines.join(', ') || 'none') +
@@ -117,6 +120,56 @@ async function openEntry(id) {
   } catch (error) { cancelBackgroundPreview(); throw error; }
   finally { opening--; }
 }
+async function inspectPatch(id) {
+  const repository = session.repo_key, generation = queueGeneration;
+  try {
+    const inspection = await api(`/api/queue/${id}/inspect`);
+    if (repository !== session.repo_key || generation !== queueGeneration) return;
+    $('#inspector-title').textContent = inspection.entry.path;
+    $('#inspector-text').textContent = inspection.text;
+    $('#inspector-files').replaceChildren();
+    const groups = [
+      ['Text changes', inspection.files.filter(file => file.operation === 'modify' && (!file.kind || file.kind === 'text'))],
+      ['File changes', inspection.files.filter(file => file.operation !== 'modify' || file.kind && file.kind !== 'text')],
+    ];
+    for (const [title, files] of groups) {
+      if (!files.length) continue;
+      const group = node('section', 'review-group'); group.append(node('h2', '', title));
+      for (const file of files) {
+        const row = node('div', 'inspection-file');
+        row.append(node('span', '', file.path));
+        if (file.operation !== 'modify') row.append(node('span', 'muted', file.operation === 'create' ? 'Created file' : 'Deleted file'));
+        if (file.exists) row.append(button('Open file', async () => {
+          if (!safeNavigate()) return;
+          $('#patch-inspector').close();
+          try { await showSource(file.path); } catch (error) { toast(error.message, true); }
+        }));
+        else if (!file.changed_file) row.append(node('span', 'muted', file.error));
+        group.append(row);
+        if (file.changed_file) {
+          const details = node('details', 'changed-file inspected-file'); details.dataset.path = file.path;
+          const body = node('div', 'changed-file-content');
+          details.append(node('summary', '', 'Open To See Changed File'), body);
+          let loaded = false;
+          details.addEventListener('toggle', async () => {
+            if (!details.open || loaded) return;
+            loaded = true; body.textContent = 'Loading file from patch…';
+            try {
+              const info = await api(`/api/queue/${id}/file?path=${encodeURIComponent(file.path)}&hash=${inspection.hash}`);
+              if (repository !== session.repo_key || generation !== queueGeneration) return;
+              const viewer = node('source-viewer'); body.replaceChildren(viewer); viewer.model = info;
+            } catch (error) { loaded = false; body.textContent = error.message; }
+          });
+          group.append(details);
+        }
+      }
+      $('#inspector-files').append(group);
+    }
+    if (!inspection.files.length) $('#inspector-files').append(node('p', 'muted', 'No readable target paths could be identified. The patch text is shown below.'));
+    $('#warning-dialog').close(); $('#patch-inspector').showModal();
+  } catch (error) { toast(error.message, true); }
+}
+$('#warning-open').addEventListener('click', () => inspectPatch(warningEntry));
 function showWarning(id, message) {
   warningEntry = id; $('#warning-text').textContent = message;
   const item = session.queue.entries.find(item => item.id === id);
@@ -138,7 +191,7 @@ function renderReview() {
     const empty = node('p', 'empty-state', entry?.error || 'Add a patch to review_queue or choose one from the list.');
     $('#changes').append(empty);
     if (entry?.error) {
-      $('#changes').append(button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id)));
+      $('#changes').append(button('Open patch', () => inspectPatch(entry.id)), button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id)));
     }
     return;
   }
@@ -148,12 +201,21 @@ function renderReview() {
   $('#reject-all').disabled = !active || !counts.pending || busy || Boolean(contextEdit);
   if (!valid) {
     const warning = node('div', 'form-error', entry.error || 'This patch cannot apply to the current repository.');
-    warning.append(button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id))); $('#changes').append(warning);
+    warning.append(button('Open patch', () => inspectPatch(entry.id)), button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id))); $('#changes').append(warning);
   }
-  for (const file of proposal.files) {
-    const diff = node('review-diff'); $('#changes').append(diff);
-    diff.model = {file, context: $('#context-size').value, active, busy: busy || Boolean(contextEdit), savingSource: busy,
-      drafts, editing, expanded, contextEdit, mode: session.mode, locations: previewLocations()};
+  const groups = [
+    ['Text changes', proposal.files.filter(file => (file.operation || 'modify') === 'modify' && !['media', 'binary'].includes(file.kind))],
+    ['File changes', proposal.files.filter(file => (file.operation || 'modify') !== 'modify' || ['media', 'binary'].includes(file.kind))],
+  ];
+  for (const [title, files] of groups) {
+    if (!files.length) continue;
+    const group = node('section', 'review-group'); group.append(node('h2', '', title)); $('#changes').append(group);
+    for (const file of files) {
+      const diff = node('review-diff'); group.append(diff);
+      diff.model = {file, context: $('#context-size').value, active, busy: busy || Boolean(contextEdit), savingSource: busy,
+        drafts, editing, expanded, contextEdit, hideOriginal: hiddenOriginals.has(file.path), fileOpen: expandedFiles.has(file.path), mode: file.mode || session.mode, locations: previewLocations(),
+        assetUrls: Object.fromEntries(['before', 'after'].map(side => [side, sessionUrl(`/api/proposals/${proposal.id}/asset?path=${encodeURIComponent(file.path)}&side=${side}`)]))};
+    }
   }
   $('#apply').hidden = proposal.status !== 'reviewing'; $('#undo').hidden = proposal.status !== 'applied';
   $('#apply').disabled = !active || busy || !session.allow_write || counts.pending > 0 || counts.accepted === 0 || drafts.size > 0 || Boolean(contextEdit);
@@ -166,6 +228,14 @@ function renderReview() {
   previewHint();
   updatePdfLocations();
 }
+$('#changes').addEventListener('file-visibility', event => {
+  const {path, open} = event.detail;
+  if (open) expandedFiles.add(path); else expandedFiles.delete(path);
+});
+$('#changes').addEventListener('original-visibility', event => {
+  const {path, hidden} = event.detail;
+  if (hidden) hiddenOriginals.add(path); else hiddenOriginals.delete(path);
+});
 $('#changes').addEventListener('open-source', event => {
   if (safeNavigate()) showSource(event.detail).catch(error => toast(error.message, true));
 });
@@ -175,7 +245,8 @@ $('#changes').addEventListener('review-action', event => {
   const {action, id, decision, new: update} = event.detail;
   const hunk = hunks().find(h => h.id === id);
   if (action === 'preview-section') scrollToPdf(id);
-  else if (action === 'edit') { if (contextEdit) return; editing.add(id); renderReview(); $(`article[data-hunk="${id}"] source-editor`)?.focus(); }
+  else if (action === 'edit') { if (contextEdit) return; editing.add(id);
+    const file = proposal.files.find(file => file.hunks.some(hunk => hunk.id === id)); if (file) expandedFiles.add(file.path); renderReview(); $(`article[data-hunk="${id}"] source-editor`)?.focus(); }
   else if (action === 'cancel') { editing.delete(id); drafts.delete(id); renderReview(); }
   else if (action === 'save') updateDecisions([{id, new: update, decision: update === hunk.new ? hunk.decision : 'pending'}]);
   else if (action === 'decision') updateDecisions([{id, decision, ...(drafts.has(id) ? {new: drafts.get(id)} : {})}]);
@@ -253,18 +324,66 @@ async function startReconciliation(source) {
 }
 function reconciliationStatus() {
   if (!reconciliation) return;
-  const targets = reconciliation.files.reduce((count, file) => count + file.hunks.filter(hunk => !hunk.confirmed).length, 0);
-  const remaining = reconciliation.files.reduce((count, file) => count + conflicts(file.result).length, 0);
-  const changed = reconciliation.files.some(file => file.result !== file.current);
-  $('#reconcile-status').textContent = targets ? `${targets} target ranges need confirmation.` : remaining ?
+  const active = reconciliation.files.filter(file => file.resolution === 'edited');
+  const choices = reconciliation.files.filter(file => !file.resolution).length;
+  const targets = active.reduce((count, file) => count + file.hunks.filter(hunk => !hunk.confirmed).length, 0);
+  const remaining = active.reduce((count, file) => count + conflicts(file.result).length, 0);
+  const changed = reconciliation.files.some(file => file.resolution === 'incoming' ?
+    file.incoming_digest !== file.base_digest || file.incoming_exists !== file.current_exists :
+    file.resolution === 'edited' && (file.result !== file.current || file.result_exists !== file.current_exists));
+  for (const field of $$('#reconcile-files input[data-presence]')) {
+    const file = reconciliation.files.find(file => file.path === field.dataset.presence); field.checked = file.result_exists;
+  }
+  $('#reconcile-status').textContent = choices ? `${choices} files need a choice: keep current or use the update.` : targets ? `${targets} target ranges need confirmation.` : remaining ?
     `${remaining} conflicts remain. Choose a side or edit the resolved update.` : changed ?
       'Ready to save as pending changes for review.' : 'No changes remain relative to current source.';
-  $('#reconcile-save').disabled = busy || Boolean(targets || remaining) || !changed;
+  $('#reconcile-save').disabled = busy || Boolean(choices || targets || remaining) || !changed;
 }
 function renderReconciliation() {
   $('#reconcile-files').replaceChildren();
   for (const file of reconciliation.files) {
     const section = node('section', 'reconcile-file'); section.append(node('h3', '', file.path), node('p', 'muted', file.method));
+    if (file.issue) section.append(node('p', 'reconcile-issue', file.issue));
+    const opaque = ['media', 'binary'].includes(file.kind);
+    const choices = node('div', 'merge-choices');
+    const keep = button('Keep current file', () => choose('current'));
+    const update = button(opaque ? 'Use incoming file' : 'Use resolved update', () => choose(opaque ? 'incoming' : 'edited'));
+    update.disabled = Boolean(file.blocked || (opaque && !file.incoming_available));
+    choices.append(keep, update); section.append(choices);
+    const status = node('p', 'muted'); status.setAttribute('aria-live', 'polite'); section.append(status);
+    const contents = node('div', 'reconcile-contents'); section.append(contents);
+    function choose(resolution) {
+      file.resolution = resolution;
+      keep.setAttribute('pressed', String(resolution === 'current'));
+      update.setAttribute('pressed', String(['incoming', 'edited'].includes(resolution)));
+      status.textContent = resolution === 'current' ? 'Current file kept unchanged; omitted from the new patch.' :
+        resolution ? 'Update included in the new patch for review.' : 'Choose how to handle this file.';
+      if (!opaque) contents.inert = resolution === 'current' || Boolean(file.blocked);
+      reconciliationStatus();
+    }
+    if (opaque) {
+      const columns = node('div', 'reconcile-assets');
+      for (const side of ['current', 'incoming']) {
+        const panel = node('div', 'asset-side'); panel.append(node('h4', '', side === 'current' ? 'Current file' : 'Incoming file'));
+        if (side === 'incoming' && !file.incoming_available) panel.append(node('p', 'muted', 'Incoming content unavailable. Keep current to review the other files.'));
+        else {
+          const viewer = node('asset-viewer'); panel.append(viewer);
+          const url = sessionUrl('/api/reconcile/asset?reference=' + encodeURIComponent(JSON.stringify(reconciliation.reference)) +
+            '&path=' + encodeURIComponent(file.path) + '&side=' + side + '&base=' + encodeURIComponent(file.base_digest || ''));
+          viewer.model = {path: file.path, mime: file.mime, kind: file.kind, url,
+            absent: !file[side + '_exists'], size: file['size_' + side], label: `${side}: ${file.path}`};
+        }
+        columns.append(panel);
+      }
+      contents.append(columns); $('#reconcile-files').append(section); choose(file.resolution); continue;
+    }
+    let presence;
+    if (file.operation !== 'modify') {
+      const field = node('ui-field'); field.setAttribute('label', 'File action');
+      const label = node('label', 'checkbox-label'); presence = node('input'); presence.type = 'checkbox';
+      presence.dataset.presence = file.path; presence.checked = file.result_exists;
+      label.append(presence, document.createTextNode(' Keep this file (unchecked removes it)')); field.append(label); contents.append(field);
+    }
     for (const hunk of file.hunks) {
       const region = node('details', 'reconcile-target'); region.open = !hunk.confirmed;
       region.append(node('summary', '', hunk.confirmed ?
@@ -293,7 +412,10 @@ function renderReconciliation() {
             throw new Error('Source or patch changed. Cancel and reopen reconciliation.');
           }
           for (const item of plan.files) {
-            if (item.path !== file.path) item.result = previous.files.find(old => old.path === item.path).result;
+            if (item.path !== file.path) {
+              const old = previous.files.find(old => old.path === item.path);
+              Object.assign(item, {result: old.result, result_exists: old.result_exists, resolution: old.resolution});
+            }
           }
           reconciliation = {...plan, source: previous.source, repo: previous.repo}; renderReconciliation();
         } catch (error) { $('#reconcile-error').textContent = error.message; $('#reconcile-error').hidden = false; }
@@ -301,11 +423,17 @@ function renderReconciliation() {
       });
       controls.append(locate); region.append(controls);
       if (hunk.candidates.length > 1) region.append(node('p', 'muted', 'Matching start lines: ' + hunk.candidates.join(', ')));
-      section.append(region);
+      contents.append(region);
     }
     file.initial = file.result;
-    const editor = node('reconcile-editor'); section.append(editor); editor.model = file;
-    editor.addEventListener('input', reconciliationStatus); $('#reconcile-files').append(section);
+    const editor = node('reconcile-editor'); contents.append(editor); editor.model = file;
+    presence?.addEventListener('change', () => {
+      file.result_exists = presence.checked;
+      if (!presence.checked) file.result = '';
+      else if (!file.result) file.result = file.current;
+      editor.model = file; reconciliationStatus();
+    });
+    editor.addEventListener('input', reconciliationStatus); $('#reconcile-files').append(section); choose(file.resolution);
   }
   reconciliationStatus();
 }
@@ -318,8 +446,9 @@ $('#reconcile-save').addEventListener('click', async () => {
   const plan = reconciliation; busy = true; $('#reconcile-files').inert = true; reconciliationStatus(); $('#reconcile-error').hidden = true;
   try {
     const result = await api('/api/reconcile/save', {reference: plan.reference, placements: plan.placements,
+      resolutions: Object.fromEntries(plan.files.map(file => [file.path, file.resolution])),
       bases: Object.fromEntries(plan.files.map(file => [file.path, file.base_digest])),
-      results: Object.fromEntries(plan.files.map(file => [file.path, file.result]))});
+      results: Object.fromEntries(plan.files.map(file => [file.path, file.result_exists ? file.result : null]))});
     entry = result.entry; proposal = result.proposal; sourcePath = null;
     $('#reconcile-dialog').close(); queueGeneration++; invalidatePreview();
     sessionStorage.setItem('review-entry:' + session.repo_key, entry.id);
@@ -333,12 +462,12 @@ async function showSource(path) {
   const generation = ++contextGeneration, repo = session.repo_key;
   const result = await api('/api/file?path=' + encodeURIComponent(path));
   if (generation !== contextGeneration || session.repo_key !== repo) return;
-  sourcePath = path; sourceText = result.text; sourceDigest = result.base_digest; contextEdit = null;
+  sourcePath = path; sourceInfo = result; sourceText = result.text || ''; sourceDigest = result.base_digest; contextEdit = null;
   $('#review-view').hidden = true; $('#source-view').hidden = false;
-  $('#source-title').textContent = path; renderSource(); renderNav();
+  $('#source-title').textContent = path; $('#source-note').hidden = result.editable === false; renderSource(); renderNav();
 }
 function renderSource() {
-  $('#source-text').model = {text: sourceText, path: sourcePath, editable: Boolean(session.repo), contextEdit, busy, mode: session.mode};
+  $('#source-text').model = {...sourceInfo, text: sourceText, path: sourcePath, editable: Boolean(session.repo) && sourceInfo?.editable !== false, contextEdit, busy, mode: sourceInfo?.mode || session.mode};
 }
 function renderEditorView() { if (sourcePath) renderSource(); else renderReview(); }
 function focusSourceEditor() {
@@ -360,7 +489,7 @@ async function beginSourceEdit(path, line, scope = 'paragraph', expectedDigest =
     if (generation !== contextGeneration || repo !== session.repo_key) return;
     busy = false;
     if (region.hunk) {
-      contextEdit = null; sourcePath = null; editing.add(region.hunk); renderReview(); renderNav(); focusReviewSection(region.hunk);
+      contextEdit = null; sourcePath = null; editing.add(region.hunk); expandedFiles.add(region.path); renderReview(); renderNav(); focusReviewSection(region.hunk);
       $(`article[data-hunk="${region.hunk}"] source-editor`)?.focus(); return;
     }
     contextEdit = {...region, entry: current ? entry.id : null};
@@ -456,6 +585,7 @@ $('#attach-repo').addEventListener('click', async () => {
   $('#attach-repo').disabled = true; $('#repo-error').hidden = true;
   try {
     session = await api('/api/repository', {path: directory.path, allow_write: $('#repo-write').checked, mode: $('#repo-mode').value});
+    rememberPdfPosition(); displayedPdfKey = null; cancelPdfPosition(); pdfTarget = '';
     entry = proposal = sourcePath = lastBuild = null; contextEdit = null; contextGeneration++; buildGeneration++; drafts.clear(); editing.clear(); expanded.clear();
     $('#pdf-pages').hidden = $('#pdf-frame').hidden = $('#open-pdf').hidden = $('#pdf-zoom-control').hidden = true;
     $('#build-warning').hidden = true;
@@ -488,7 +618,7 @@ $('#import-submit').addEventListener('click', async () => {
 });
 $('#context-open').addEventListener('click', () => {
   $('#context-files').replaceChildren(); $('#context-fallback').hidden = true;
-  for (const file of session.files) {
+  for (const file of session.context_files || session.files) {
     const label = node('label'), input = node('input'); input.type = 'checkbox'; input.value = file;
     input.checked = session.mode === 'code' ? file === sourcePath || proposal?.files.some(item => item.path === file) :
       file === $('#main-file').value || file.endsWith('.bib'); label.append(input, document.createTextNode(file)); $('#context-files').append(label);
@@ -531,8 +661,10 @@ function previewHint() {
 for (const id of ['main-file', 'preview-selection', 'engine', 'compile-strict']) $('#' + id).addEventListener('change', () => { previewHint(); updatePdfLocations(); warmPreview(); });
 $('#toggle-log').addEventListener('click', () => { $('#build-log').hidden = !$('#build-log').hidden; $('#toggle-log').label = $('#build-log').hidden ? 'Show log' : 'Hide log'; });
 $('#pdf-zoom').addEventListener('change', () => {
+  rememberPdfPosition(); preparePdfPosition();
   $('#pdf-pages').classList.remove('zoom-125', 'zoom-150', 'zoom-200');
   if ($('#pdf-zoom').value !== 'fit') $('#pdf-pages').classList.add('zoom-' + $('#pdf-zoom').value);
+  restorePdfPosition();
 });
 function previewOptions() {
   if (!session?.repo || session.mode === 'code' || !session.compiler.can_compile || !$('#main-file').value) return null;
@@ -540,7 +672,8 @@ function previewOptions() {
   if (selection !== 'working' && (!proposal || proposal.status !== 'reviewing' || entry?.status === 'invalid')) return null;
   return {main: $('#main-file').value, engine: $('#engine').value, selection,
     proposal: selection === 'working' ? null : proposal?.id,
-    revision: selection === 'working' ? null : proposal?.revision, strict: $('#compile-strict').checked};
+    revision: selection === 'working' ? null : proposal?.revision, strict: $('#compile-strict').checked,
+    pages: $('#pdf-viewer').value === 'pages'};
 }
 function invalidatePreview() {
   buildGeneration++; previewRun = null; previewStale();
@@ -603,7 +736,10 @@ async function pollBuild(run) {
     if (run.show) $('#build-log').textContent = job.log;
     if (job.status === 'running') { await new Promise(resolve => setTimeout(resolve, 300)); continue; }
     if (job.status === 'cancelled') { $('#build-badge').textContent = 'Preview cancelled'; return; }
-    if (run.show || ['succeeded', 'with_errors'].includes(job.status)) displayBuild(job);
+    if (run.show || ['succeeded', 'with_errors'].includes(job.status)) {
+      displayBuild(job);
+      if (job.pdf) watchPreviewDetails(job.id, run.generation);
+    }
     else {
       $('#build-badge').textContent = 'Background build failed';
       $('#build-log').textContent = job.log;
@@ -611,35 +747,117 @@ async function pollBuild(run) {
     return;
   }
 }
+// Positions belong to the displayed repository and main document, not a patch ID.
+// Read at replacement time so scrolling during a background compile is retained.
+function renderedPdfPosition() {
+  const container = $('#pdf-pages'), images = $$('#pdf-pages img');
+  if (container.hidden || !container.clientHeight || !images.length) return null;
+  const top = container.getBoundingClientRect().top + container.clientTop;
+  const image = images.find(image => image.getBoundingClientRect().bottom > top) || images.at(-1);
+  const rect = image.getBoundingClientRect();
+  if (!rect.height || !image.naturalHeight) return null;
+  return {page: Number(image.dataset.page), offset: Math.max(0, Math.min(1, (top - rect.top) / rect.height)),
+    horizontal: container.scrollLeft / Math.max(1, container.scrollWidth - container.clientWidth)};
+}
+function rememberPdfPosition() {
+  if (!displayedPdfKey || ($('#pdf-pages').hidden && $('#pdf-frame').hidden)) return;
+  const position = pdfPositions.get(displayedPdfKey) || {};
+  if (!pendingPdfPosition) {
+    const rendered = renderedPdfPosition();
+    if (rendered) {
+      position.rendered = rendered;
+      pdfTarget = '#page=' + rendered.page;
+    }
+  }
+  // Browser PDF plugins keep manual scrolling private. Preserve app navigation
+  // fragments (including zoom/view parameters) without probing plugin internals.
+  position.target = pdfTarget;
+  if (lastBuild?.pdf) $('#open-pdf').href = lastBuild.pdf + pdfTarget;
+  const sizes = $$('#pdf-pages img').map((image, index) => image.naturalHeight ? [image.naturalWidth, image.naturalHeight] : position.sizes?.[index]);
+  if (sizes.some(Boolean)) position.sizes = sizes;
+  pdfPositions.set(displayedPdfKey, position);
+}
+function cancelPdfPosition() {
+  pendingPdfPosition = null; pdfPositionGeneration++;
+}
+function preparePdfPosition() {
+  cancelPdfPosition();
+  const page = Number(new URLSearchParams(pdfTarget.slice(1)).get('page'));
+  const position = pdfPositions.get(displayedPdfKey)?.rendered ||
+    (Number.isInteger(page) && page > 0 ? {page, offset: 0, horizontal: 0} : null);
+  if (position) pendingPdfPosition = {...position, key: displayedPdfKey, generation: pdfPositionGeneration};
+}
+function restorePdfPosition() {
+  const position = pendingPdfPosition, container = $('#pdf-pages'), images = $$('#pdf-pages img');
+  if (!position || position.generation !== pdfPositionGeneration || position.key !== displayedPdfKey || container.hidden || !container.clientHeight || !images.length) return;
+  const page = Math.min(position.page, images.length), image = images[page - 1];
+  const rect = image.getBoundingClientRect(), top = container.getBoundingClientRect().top + container.clientTop;
+  container.scrollTop += rect.top - top + rect.height * position.offset;
+  container.scrollLeft = position.horizontal * Math.max(0, container.scrollWidth - container.clientWidth);
+  if (images.slice(0, page).every(image => image.complete && image.naturalHeight)) {
+    pendingPdfPosition = null; rememberPdfPosition();
+  }
+}
+$('#pdf-pages').addEventListener('scroll', () => { if (!pendingPdfPosition) rememberPdfPosition(); }, {passive: true});
+// A hidden pane may finish loading before it has a measurable viewport.
+new ResizeObserver(restorePdfPosition).observe($('#pdf-pages'));
+// A user gesture always wins over a delayed image-load restoration.
+for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) $('#pdf-pages').addEventListener(type, () => {
+  cancelPdfPosition();
+}, {passive: true});
 function clearPreview() {
+  rememberPdfPosition(); cancelPdfPosition();
   $('#pdf-pages').hidden = $('#pdf-frame').hidden = $('#open-pdf').hidden = $('#pdf-zoom-control').hidden = true;
   $('#pdf-empty').hidden = false; $('#pdf-frame').removeAttribute('src');
   pdfTarget = ''; $('#pdf-location').hidden = true;
 }
 function displayBuild(job) {
-  lastBuild = job; pdfTarget = ''; $('#build-warning').hidden = true; $('#build-log').textContent = job.log;
+  const samePdf = lastBuild?.id === job.id;
+  if (!samePdf) {
+    rememberPdfPosition();
+    if (['succeeded', 'with_errors'].includes(job.status)) {
+      displayedPdfKey = JSON.stringify([session.repo_key, job.main]);
+      pdfTarget = pdfPositions.get(displayedPdfKey)?.target || '';
+      preparePdfPosition();
+    }
+  }
+  lastBuild = job; $('#build-warning').hidden = true; $('#build-log').textContent = job.log;
   const uncolored = (job.changes || []).filter(change => change.decision === 'pending' && change.note).length;
   $('#annotation-note').textContent = 'Pending prose edits are green in Proposed changes; accepted and rejected edits have no review color. ' +
     (uncolored ? `${uncolored} source change(s) could not be colored safely. ` : '') +
     'Double-click text in Rendered pages to review its change or edit surrounding source. Browser PDF uses page fragments; browser support varies. ' +
     (job.warnings || []).filter(warning => /coloring|SyncTeX|locations/.test(warning)).join(' ');
   if (job.status === 'succeeded' || job.status === 'with_errors') {
-    $('#build-badge').textContent = job.status === 'with_errors' ? 'Preview with errors' : `${job.seconds}s · Ready`;
+    $('#build-badge').textContent = job.status === 'with_errors' ? 'Preview with errors' : `${job.seconds}s · Ready${job.cache_hit ? ' · Cached' : job.incremental ? ' · Incremental' : ''}`;
+    $('#build-badge').title = `PDF ready in ${job.seconds}s; source mapping: ${job.mapping_seconds == null ? 'pending' : job.mapping_seconds + 's'}; rendered pages: ${job.render_seconds == null ? 'not requested' : job.render_seconds + 's'}`;
     if (job.status === 'with_errors') {
       $('#build-warning').textContent = (job.error ? job.error + ' ' : '') + 'LaTeX reported errors. This preview may be incomplete; check the log.';
-      $('#build-warning').hidden = false; $('#build-log').hidden = false; $('#toggle-log').label = 'Hide log';
+      $('#build-warning').hidden = false;
+      if (!samePdf) { $('#build-log').hidden = false; $('#toggle-log').label = 'Hide log'; }
     }
-    $('#pdf-pages').replaceChildren();
-    (job.pages || []).forEach((url, index) => { const figure = node('figure', 'pdf-page'), image = node('img');
-      image.src = url; image.alt = `PDF page ${index + 1}`; image.loading = index === 0 ? 'eager' : 'lazy';
-      image.dataset.page = String(index + 1);
-      if (job.synctex_path) {
-        image.dataset.sourceNavigation = 'true';
-        image.title = 'Double-click text to review its change or edit surrounding source';
-      }
-      figure.append(image, node('figcaption', '', `Page ${index + 1} of ${job.pages.length}`)); $('#pdf-pages').append(figure); });
-    $('#pdf-empty').hidden = true; $('#open-pdf').href = job.pdf; $('#open-pdf').hidden = false; selectPdfViewer();
-    revealPreview();
+    const pageUrls = JSON.stringify(job.pages || []);
+    if ($('#pdf-pages').dataset.urls !== pageUrls) {
+      $('#pdf-pages').dataset.urls = pageUrls;
+      const sizes = pdfPositions.get(displayedPdfKey)?.sizes || [];
+      $('#pdf-pages').replaceChildren();
+      (job.pages || []).forEach((url, index) => { const figure = node('figure', 'pdf-page'), image = node('img');
+        image.alt = `PDF page ${index + 1}`;
+        image.loading = index < (pendingPdfPosition?.page || 1) ? 'eager' : 'lazy';
+        const size = sizes[index] || sizes[0];
+        if (size) { image.width = size[0]; image.height = size[1]; }
+        image.addEventListener('load', () => { if (image.isConnected && lastBuild?.id === job.id) restorePdfPosition(); });
+        image.addEventListener('error', () => { if (image.isConnected && lastBuild?.id === job.id) cancelPdfPosition(); });
+        image.src = url;
+        image.dataset.page = String(index + 1);
+        if (job.synctex_path) {
+          image.dataset.sourceNavigation = 'true';
+          image.title = 'Double-click text to review its change or edit surrounding source';
+        }
+        figure.append(image, node('figcaption', '', `Page ${index + 1} of ${job.pages.length}`)); $('#pdf-pages').append(figure); });
+    }
+    $('#pdf-empty').hidden = true; $('#open-pdf').href = job.pdf + pdfTarget; $('#open-pdf').hidden = false; selectPdfViewer();
+    if (!samePdf) revealPreview();
+    restorePdfPosition();
     updatePdfLocations();
     if (job.selection !== 'working' && (proposal?.id !== job.proposal || proposal?.revision !== job.revision)) previewStale();
   } else {
@@ -650,13 +868,47 @@ function displayBuild(job) {
   }
 }
 try { $('#pdf-viewer').value = localStorage.getItem('papre.pdf-viewer') === 'pages' ? 'pages' : 'browser'; } catch { /* Optional preference. */ }
+// PDF readiness releases Compile preview immediately. Optional mapping and images
+// arrive separately and must not reload the native PDF or reset its page fragment.
+const detailPolls = new Set(), pageRequests = new Set();
+async function watchPreviewDetails(id, generation = buildGeneration) {
+  const key = `${generation}:${id}`;
+  if (detailPolls.has(key)) return;
+  detailPolls.add(key);
+  try {
+    while (generation === buildGeneration && lastBuild?.id === id) {
+      const job = await api('/api/previews/' + id);
+      if (generation !== buildGeneration || lastBuild?.id !== id) return;
+      displayBuild(job);
+      if (!['pending', 'running'].includes(job.details_status)) return;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  } catch { /* Optional details never hide an already available PDF. */ }
+  finally { detailPolls.delete(key); }
+}
+async function requestRenderedPages(job) {
+  if (pageRequests.has(job.id) || job.render_attempted) return;
+  pageRequests.add(job.id);
+  const generation = buildGeneration;
+  try {
+    const updated = await api(`/api/previews/${job.id}/details`, {pages: true});
+    if (generation !== buildGeneration || lastBuild?.id !== job.id) return;
+    lastBuild = updated;
+    watchPreviewDetails(job.id, generation);
+  } catch (error) {
+    if (generation === buildGeneration && lastBuild?.id === job.id) toast(error.message, true);
+  } finally { pageRequests.delete(job.id); }
+}
 function selectPdfViewer() {
   if (!lastBuild || !['succeeded', 'with_errors'].includes(lastBuild.status)) return;
-  const pages = $('#pdf-viewer').value === 'pages' && lastBuild.pages?.length;
+  const wantsPages = $('#pdf-viewer').value === 'pages';
+  const pages = wantsPages && lastBuild.pages?.length;
+  if (wantsPages && !pages && !lastBuild.render_attempted && (!lastBuild.want_pages || lastBuild.details_status === 'cancelled')) requestRenderedPages(lastBuild);
   $('#pdf-pages').hidden = $('#pdf-zoom-control').hidden = !pages;
   $('#pdf-frame').hidden = Boolean(pages);
   const url = lastBuild.pdf + pdfTarget;
   if (!pages && $('#pdf-frame').getAttribute('src') !== url) $('#pdf-frame').src = url;
+  restorePdfPosition();
 }
 function previewLocations() {
   if (session?.mode === 'code') return {};
@@ -679,14 +931,21 @@ function updatePdfLocations() {
 function scrollToPdf(id) {
   const location = previewLocations()[id];
   if (!location?.page) { toast('Compile a matching preview to locate this change.'); return; }
+  cancelPdfPosition();
+  const positionGeneration = pdfPositionGeneration, buildId = lastBuild.id;
+  pdfTarget = '#page=' + location.page;
+  pdfPositions.set(displayedPdfKey, {...pdfPositions.get(displayedPdfKey), target: pdfTarget,
+    ...($('#pdf-pages').hidden ? {rendered: {page: location.page, offset: 0, horizontal: 0}} : {})});
   focusedChange = id; updatePdfLocations();
   if ($('#preview-pane').hidden) $('#toggle-preview').click();
   if (!$('#pdf-pages').hidden) {
     const image = $(`#pdf-pages img[data-page="${location.page}"]`);
     if (!image) { toast(`This change is on PDF page ${location.page}. Use Open PDF for pages beyond the rendered preview.`); return; }
     const position = () => {
-      const ratio = location.y / (image.naturalHeight * 72 / 120);
-      $('#pdf-pages').scrollTop = image.offsetTop + ratio * image.clientHeight - 50;
+      if (lastBuild?.id !== buildId || pdfPositionGeneration !== positionGeneration || !image.isConnected) return;
+      const ratio = location.y / (image.naturalHeight * 72 / 120), container = $('#pdf-pages');
+      container.scrollTop += image.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop + ratio * image.clientHeight - 50;
+      rememberPdfPosition();
     };
     if (image.complete) position(); else image.addEventListener('load', position, {once: true});
   } else {
@@ -703,6 +962,7 @@ function focusReviewSection(id) {
   // Restore the review column when PDF is expanded, without hiding the PDF.
   if ($('.app-layout').classList.contains('pdf-expanded')) $('#expand-preview').click();
   focusedChange = id; updatePdfLocations();
+  const changedFile = section.querySelector('details.changed-file'); if (changedFile) changedFile.open = true;
   section.scrollIntoView({block: 'center', behavior: 'smooth'});
   section.classList.add('pdf-linked'); section.tabIndex = -1; section.focus({preventScroll: true});
   setTimeout(() => section.classList.remove('pdf-linked'), 2500);
@@ -733,6 +993,7 @@ window.addEventListener('hashchange', () => {
   if (id && hunks().some(hunk => hunk.id === id)) focusReviewSection(id);
 });
 $('#pdf-viewer').addEventListener('change', () => {
+  rememberPdfPosition(); preparePdfPosition();
   try { localStorage.setItem('papre.pdf-viewer', $('#pdf-viewer').value); } catch { /* Optional preference. */ }
   selectPdfViewer();
 });
