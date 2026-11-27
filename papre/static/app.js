@@ -199,6 +199,7 @@ function renderReview() {
   $('#review-counts').textContent = `${counts.pending} pending · ${counts.accepted} accepted · ${counts.rejected} rejected`;
   $('#accept-all').disabled = !active || !counts.pending || busy || Boolean(contextEdit);
   $('#reject-all').disabled = !active || !counts.pending || busy || Boolean(contextEdit);
+  for (const control of $$('#next-unresolved, #next-unresolved-footer')) control.disabled = !active || !counts.pending || busy;
   if (!valid) {
     const warning = node('div', 'form-error', entry.error || 'This patch cannot apply to the current repository.');
     warning.append(button('Open patch', () => inspectPatch(entry.id)), button('Reconcile', () => startReconciliation({entry: entry.id})), button('Archive', () => archiveEntry(entry.id))); $('#changes').append(warning);
@@ -955,7 +956,25 @@ function scrollToPdf(id) {
     $('#open-pdf').href = lastBuild.pdf + pdfTarget;
   }
 }
-function focusReviewSection(id) {
+// Follow the displayed file groups, which can differ from proposal/file order.
+// The focused change is a cursor only while its toolbar is still in view.
+function nextUnresolvedChange() {
+  if (busy || !proposal || proposal.status !== 'reviewing' || entry?.status === 'invalid') return;
+  const sections = $$('#changes article[data-hunk]');
+  const pending = new Set(hunks().filter(hunk => hunk.decision === 'pending').map(hunk => hunk.id));
+  const candidates = sections.filter(section => pending.has(section.dataset.hunk));
+  if (!candidates.length) return;
+  const bottom = Math.min(innerHeight, $('#apply-bar').getBoundingClientRect().top);
+  const cursor = sections.findIndex(section => {
+    const top = section.querySelector('.hunk-toolbar').getBoundingClientRect().top;
+    return section.dataset.hunk === focusedChange && top >= 0 && top < bottom;
+  });
+  const target = candidates.find(section => cursor >= 0 ? sections.indexOf(section) > cursor :
+    section.querySelector('.hunk-toolbar').getBoundingClientRect().top >= 0) || candidates[0];
+  focusReviewSection(target.dataset.hunk, true);
+}
+for (const control of $$('#next-unresolved, #next-unresolved-footer')) control.addEventListener('click', nextUnresolvedChange);
+function focusReviewSection(id, toolbar = false) {
   const section = $$('article[data-hunk]').find(item => item.dataset.hunk === id);
   if (!section) return;
   sourcePath = null; $('#source-view').hidden = true; $('#review-view').hidden = false;
@@ -963,7 +982,7 @@ function focusReviewSection(id) {
   if ($('.app-layout').classList.contains('pdf-expanded')) $('#expand-preview').click();
   focusedChange = id; updatePdfLocations();
   const changedFile = section.querySelector('details.changed-file'); if (changedFile) changedFile.open = true;
-  section.scrollIntoView({block: 'center', behavior: 'smooth'});
+  (toolbar ? section.querySelector('.hunk-toolbar') : section).scrollIntoView({block: 'center', behavior: 'smooth'});
   section.classList.add('pdf-linked'); section.tabIndex = -1; section.focus({preventScroll: true});
   setTimeout(() => section.classList.remove('pdf-linked'), 2500);
   history.replaceState(null, '', '#change-' + id);

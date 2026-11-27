@@ -85,6 +85,13 @@ queue when that location and action are authorized by the user's request.
   different repository's worker. Share per-repository locks and durable history
   across windows/modes; do not create competing queue databases for one repository.
 - Disable review actions while saving so rapid clicks cannot be silently dropped.
+- Offer Next unresolved beside the review counts and in the sticky bottom action
+  bar, using the shared button component and one navigation handler. Jump through
+  pending changes in displayed group/file order, skip decided changes, wrap, reveal
+  collapsed whole-file content, and focus its change bar. Follow the current reading
+  position when the prior destination is offscreen. Disable during saves and when
+  no pending changes remain. Reuse section focusing; do not rerender editors, lose
+  drafts/undo, mutate review decisions, compile, or leave the current queued patch.
 - Import only enqueues a file. Opening a patch validates it against current source.
 - Skip retains the queued file and saved decisions for later.
 - A patch that cannot apply offers a warning with Archive; Archive moves it to

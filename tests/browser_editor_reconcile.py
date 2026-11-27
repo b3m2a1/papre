@@ -156,6 +156,53 @@ def main():
                 assert run_git(repo, 'ls-files', '-s').stdout == index
                 assert not remote and not previews, (remote, previews)
 
+                # Jump among the remaining changes without leaving this queued patch.
+                nav_source = ''.join(f'line {i} = {i}\n' for i in range(240))
+                (repo / 'nav.py').write_text(nav_source)
+                (repo / 'z-nav.py').write_text('original\n')
+                nav_update = nav_source
+                for number in (20, 80, 140, 200): nav_update = nav_update.replace(f'line {number} = {number}\n', f'changed {number}\n')
+                import_patch('Navigate unresolved changes', git_patch({'nav.py': (nav_source, nav_update),
+                    'z-nav.py': ('original\n', 'updated\n'), 'a-created.txt': (None, 'Created file content.\n')}))
+                expect(page.locator('article.hunk')).to_have_count(6)
+                ids = page.locator('article.hunk').evaluate_all('sections => sections.map(section => section.dataset.hunk)')
+                def change(identifier): return page.locator(f'article[data-hunk="{identifier}"]')
+                change(ids[0]).get_by_role('button', name='Accept', exact=True).click()
+                expect(page.locator('#review-counts')).to_contain_text('5 pending')
+                change(ids[2]).get_by_role('button', name='Reject', exact=True).click()
+                expect(page.locator('#review-counts')).to_contain_text('4 pending')
+                writes = []
+                page.on('request', lambda request: writes.append(request.url) if request.method == 'POST' else None)
+                def jump(identifier, toolbar=False):
+                    control = '#next-unresolved' if toolbar else '#next-unresolved-footer'
+                    page.locator(control + ' button').click()
+                    page.wait_for_function('id => document.activeElement?.dataset.hunk === id', arg=identifier)
+                    page.wait_for_function('id => {const top=document.querySelector(`[data-hunk="${id}"] .hunk-toolbar`).getBoundingClientRect().top; return top>=0 && top<innerHeight-80}', arg=identifier)
+                page.evaluate('window.scrollTo(0,0)')
+                jump(ids[1], toolbar=True)
+                for identifier in (ids[3], ids[4], ids[5], ids[1]): jump(identifier)
+                assert change(ids[5]).locator('details.changed-file').evaluate('details => details.open')
+                # Navigating is reversible even with an unsaved live CodeMirror draft.
+                change(ids[1]).get_by_role('button', name='Edit', exact=True).click()
+                nav_editor = change(ids[1]).locator('source-editor')
+                nav_editor.evaluate("element => {window.navigationEditor=element.view; element.view.dispatch({changes:{from:0,to:0,insert:'draft '}})}")
+                draft = nav_editor.evaluate('element => element.value')
+                for identifier in (ids[3], ids[4], ids[5], ids[1]): jump(identifier)
+                assert nav_editor.evaluate('element => element.view === window.navigationEditor')
+                assert nav_editor.evaluate('element => element.value') == draft
+                expect(page.locator('#review-counts')).to_contain_text('4 pending')
+                assert not writes, writes
+                page.screenshot(path=str(qa / 'next-unresolved-change.png'))
+                change(ids[1]).get_by_role('button', name='Cancel edit', exact=True).click()
+                page.get_by_role('button', name='Accept pending', exact=True).click()
+                expect(page.locator('#review-counts')).to_contain_text('0 pending')
+                expect(page.locator('#next-unresolved button')).to_be_disabled()
+                expect(page.locator('#next-unresolved-footer button')).to_be_disabled()
+                assert (repo / 'nav.py').read_text() == nav_source
+                assert (repo / 'z-nav.py').read_text() == 'original\n'
+                assert not (repo / 'a-created.txt').exists()
+                assert run_git(repo, 'ls-files', '-s').stdout == index
+
                 # TeX's shortcut uses percent comments in the shared editor too.
                 page.get_by_role('button', name='Choose repository', exact=True).click()
                 page.locator('#repo-mode').select_option('latex')
@@ -169,9 +216,12 @@ def main():
                 assert editor.evaluate('element => element.value') == '% First line.\n% Second line.\n'
                 page.keyboard.press('Meta+/')
                 assert editor.evaluate('element => element.value') == 'First line.\nSecond line.\n'
+                page.locator('#next-unresolved-footer button').click()
+                assert editor.evaluate('element => element.value') == 'First line.\nSecond line.\n'
+                expect(page.locator('article.hunk')).to_be_focused()
                 assert not errors, errors
                 browser.close()
-                print('CodeMirror comments/undo, three-way reconciliation, archived revival, pending rejection, read-only source, and local-only assets passed.')
+                print('CodeMirror comments/undo, reconciliation, archive revival, unresolved-change navigation/wrap, live drafts, read-only source, and local-only assets passed.')
         finally:
             server.shutdown()
             server.server_close()
